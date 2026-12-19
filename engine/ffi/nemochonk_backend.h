@@ -76,6 +76,7 @@ class NemoSession final : public ffi::SessionBackend {
     std::vector<ImageInput> images;
     std::vector<StagedImage> staged_images;
     std::vector<EncodedImageSpan> encoded_images;
+    int capture = 0;
   };
  public:
   NemoSession(Model& model, int capacity, bool draft, int cache_mib=0, bool resume=false, int slots=1,
@@ -206,6 +207,9 @@ class NemoSession final : public ffi::SessionBackend {
     Check(std::all_of(r.ids.begin(), r.ids.end(), Valid) &&
           std::all_of(r.stop_ids.begin(), r.stop_ids.end(), Valid), "invalid token ID");
     Check(r.spec >= 0 && r.spec <= kTreeDepth && (!r.spec || draft_), "MTP depth must be enabled and at most five");
+    Check(r.score_ids.empty() || (r.max_tokens == 1 && !r.constraint && !r.top_logprobs &&
+                                  std::all_of(r.score_ids.begin(), r.score_ids.end(), Valid)),
+          "a score request needs max_tokens 1, no constraint or logprobs, and valid token IDs");
     Check(r.cache_control=="auto" || r.cache_control=="refresh" || r.cache_control=="bypass", "invalid cache policy");
     Check(r.cache_prefix_tokens >= 0 && size_t(r.cache_prefix_tokens) <= r.ids.size() &&
           r.shared_prefix_tokens >= 0 && size_t(r.shared_prefix_tokens) <= r.ids.size(), "invalid cache prefix");
@@ -352,7 +356,7 @@ class NemoSession final : public ffi::SessionBackend {
         // Round outward. The host repeats the exact min-p comparison.
         race = {o.temperature,o.temperature*(std::log(o.min_p)-1e-6),o.seed};
       }
-      race.screen=!s.request.top_logprobs && !s.request.phases.HasSampling() && (!o.HostDraw() || race.temperature>0);
+      race.screen=!s.request.top_logprobs && s.request.score_ids.empty() && !s.request.phases.HasSampling() && (!o.HostDraw() || race.temperature>0);
       model_.SetRace(race);
       s.cursor = paged_ ? RestoreOpenedPagedSequence(s, paged_match, best_off, best_full_cid)
                         : cache_.Open(s.cache,s.request,s.images);
@@ -466,15 +470,22 @@ class NemoSession final : public ffi::SessionBackend {
     if (s.cache.host) {
       // A capture can split the pass, but the externally reported cursor
       // must advance by a whole chunk even if two frontiers lie inside it.
+      // The last frontier inside the pass is kept during it when the model
+      // can, so the rows after it do not stream the weights a second time.
       int a = s.request.cache_prefix_tokens, b = s.request.shared_prefix_tokens;
       if (a>b) std::swap(a,b);
       for (int prefix : {a,b}) {
-        if (s.cursor<prefix && prefix<end) PrefillTo(s,prompt,prefix,false);
+        if (s.cursor>=prefix || prefix>=end || prefix==s.capture) continue;
+        if (prefix==b && model_.MarkCapture(prefix)) s.capture = prefix;
+        else PrefillTo(s,prompt,prefix,false);
       }
     }
     PrefillTo(s,prompt,end,final);
     if (final && s.cache.live && s.request.max_tokens>1) model_.SavePrompt();
-    if (final && s.request.max_tokens) Emit(s,out,0);
+    if (final && s.request.max_tokens) {
+      if (s.request.score_ids.empty()) Emit(s,out,0);
+      else Score(s);
+    }
     s.progress.prefill_seconds += Seconds(start);
     if (final) Finish(s,out);
   }
@@ -535,12 +546,19 @@ class NemoSession final : public ffi::SessionBackend {
       s.cache.RememberImages(s.images, size_t(end));
       s.cursor = end;
     } else if (s.request.max_tokens) model_.Readout();
-    if (s.cache.host && (final || end==s.request.cache_prefix_tokens || end==s.request.shared_prefix_tokens)) {
-      auto start = Clock::now();
-      if (paged_) CapturePagedCheckpoint(s, prompt.first(end), s.images, s.request.cache_control == "refresh");
-      else cache_.Capture(s.cache,prompt.first(end),s.images,s.request.cache_control=="refresh");
-      s.progress.capture_seconds += Seconds(start);
+    if (s.capture) {
+      Checkpoint(s, prompt.first(s.capture));
+      model_.MarkCapture(-1);
+      s.capture = 0;
     }
+    if (s.cache.host && (final || end==s.request.cache_prefix_tokens || end==s.request.shared_prefix_tokens))
+      Checkpoint(s, prompt.first(end));
+  }
+  void Checkpoint(Slot& s, std::span<const int> ids) {
+    auto start = Clock::now();
+    if (paged_) CapturePagedCheckpoint(s, ids, s.images, s.request.cache_control == "refresh");
+    else cache_.Capture(s.cache, ids, s.images, s.request.cache_control == "refresh");
+    s.progress.capture_seconds += Seconds(start);
   }
   void Release(Slot& s) {
     const auto start = Clock::now();
@@ -571,6 +589,8 @@ class NemoSession final : public ffi::SessionBackend {
     s.pool_images.clear();
     s.pool_seq_opened = false;
     s.pool_seq_id = 0;
+    if (s.capture) model_.MarkCapture(-1);
+    s.capture = 0;
     s.lookup.reset();
     s.grammar.reset();
     s.dead_end = false;
@@ -586,6 +606,15 @@ class NemoSession final : public ffi::SessionBackend {
       return sampling::FromCandidates(std::move(candidates),active).KeyedSample(active.seed,position);
     }
     return sampling::Draw(model_.Logits(row),active,s.history,position);
+  }
+  void Score(Slot& s) {
+    const auto row = model_.Logits(0);
+    s.progress.scores.clear();
+    for (const int id : s.request.score_ids) {
+      if (!std::isfinite(row[id])) throw std::runtime_error("non-finite score logit");
+      s.progress.scores.push_back(row[id]);
+    }
+    s.progress.stopped = true;
   }
   void Emit(Slot& s, Events& out, int row) {
     const auto& active = s.request.phases.Active(s.options,s.phase.phase);

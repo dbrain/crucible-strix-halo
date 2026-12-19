@@ -6,6 +6,7 @@
 #include <deque>
 #include <memory>
 #include <new>
+#include "kernels/dsa.h"
 #ifdef __HIPCC__
 #include "../../gfx1151/common.h"
 #include "kernels/gdp.h"
@@ -69,10 +70,18 @@ class Buffer {
   uint8_t* ptr_ = nullptr;
 };
 
+// Prompt tiles hold the largest packed projection, or the expanded DSA
+// prefix and the index panels for the slot capacity. The workspace
+// allowance covers the projection.
+inline constexpr uint64_t kProjectionTiles = 18432ULL*kWidth*2;
+inline uint64_t PromptTileBytes(int context) {
+  return std::max<uint64_t>(kProjectionTiles,kernels::dsa_panel_bytes(context));
+}
 inline uint64_t Reservation(int context, bool exact = true, bool vision = false) {
   Require(context > 0 && context <= kNemoContext, "context outside 1..1048576");
   // Covers sizeof(Workspace) + kBank + gpu::kSnapshots (< 1280 MiB per forward.h:73).
-  const uint64_t base = (exact ? kResident : kPackedResident) + kTables + (1280ULL<<20) + 262144 + 6440ULL*context;
+  const uint64_t tiles = exact ? 0 : PromptTileBytes(context) - kProjectionTiles;
+  const uint64_t base = (exact ? kResident : kPackedResident) + kTables + (1280ULL<<20) + 262144 + 6440ULL*context + tiles;
   return vision ? base + kVisionResident + kVisionWorkspaceBytes : base;
 }
 // Admission at session creation covers only allocations after engine load.

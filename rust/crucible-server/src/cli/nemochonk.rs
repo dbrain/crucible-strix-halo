@@ -29,6 +29,7 @@ const WORKSPACE: u64 = 1280 * MIB; // Covers sizeof(Workspace) + kBank + gpu::kS
 const DSA_ROWS: u64 = 8 * (528 + 132) + (1024 + 132); // FP8 target, BF16 draft, FP8 index per layer.
 pub const PAGE_BUDGET_BYTES: u64 = PAGE_TOKENS * (DSA_ROWS + 4); // 64 * 6,440 = 412,160 B per unified KV page.
 const DSA_SCRATCH: u64 = 262_144;
+const PROJECTION_TILES: u64 = 18_432 * 3_072 * 2;
 
 // Header size without length, payload size, and digest of the length and header.
 const SHARDS: [(u64, u64, &str); 4] = [
@@ -90,8 +91,18 @@ pub fn resident_bytes_for(ctx: i64, exact: bool, vision: bool) -> Result<u64, St
     }
     let weights = if exact { TEXT_AND_MTP } else { PACKED_TEXT_AND_MTP };
     // The bound above keeps both operations within u64. The DSA scratch uses one f32 per position.
-    let base = weights + POINTERS + WORKSPACE + DSA_SCRATCH + (DSA_ROWS + 4) * ctx as u64;
+    let base = weights + POINTERS + WORKSPACE + DSA_SCRATCH + (DSA_ROWS + 4) * ctx as u64 + prompt_tile_excess(ctx, exact);
     Ok(if vision { base + VISION_WEIGHTS + VISION_WORKSPACE } else { base })
+}
+
+/// Packed prompt passes expand the DSA prefix (up to 262,144 keys) to BF16 and pack the index panels into the
+/// prompt tiles, mirroring PromptTileBytes in weights.h.
+fn prompt_tile_excess(ctx: i64, exact: bool) -> u64 {
+    if exact {
+        return 0;
+    }
+    let ctx = ctx as u64;
+    (ctx.clamp(32_768, 262_144) * 1024 + (ctx.div_ceil(16) + 64) * 12_288).saturating_sub(PROJECTION_TILES)
 }
 
 pub fn resident_bytes_with_vision(ctx: i64, vision: bool) -> Result<u64, String> {

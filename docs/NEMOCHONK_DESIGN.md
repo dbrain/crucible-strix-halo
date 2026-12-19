@@ -103,6 +103,7 @@ For each visible position j, sum `scaled_weight[h]*ReLU(dot(iq[h],ik[j]))` acros
 Select the highest 2,048 scores, or the entire causal prefix if shorter. Prefer the earlier position on ties.
 All 16 query heads use the same selected positions and the same K and V head.
 Compute `softmax_j(dot(q[h],k[j])/16)` over that set. Sum V with those probabilities. Concatenate the heads and apply `wo`.
+Packed prompt passes attend over a BF16-expanded prefix. `CRUCIBLE_NEMO_DEEP_ATTN=gather` (default) expands up to 262,144 keys, which changes numerics past 32,768 keys; `exact` expands up to 32,768 keys and keeps the per-row paged path beyond them. Both modes use the same index scores and selection.
 
 ### Dense FFN, shortcut MoE and MTP
 
@@ -256,6 +257,7 @@ For one stream with capacity C, reserve these bytes:
 | MTP KV and index | (1024 + 128 + 4) × C |
 | Reusable DSA workspace | 262,144 + 4 × C |
 | Fixed allowance for workspace, GDP bank, and snapshot bank (`1,280 MiB`) | 1,342,177,280 |
+| Packed only: expanded prompt prefix and index panels beyond the projection tiles | max(0, 1024 × min(max(C, 32,768), 262,144) + 12,288 × (⌈C/16⌉ + 64) − 113,246,208) |
 | Vision tower and scratch arena (default on; omit with `--no-vision`: `3,339,231,232` + `528 MiB`) | 3,892,879,360 |
 | Host snapshot prefix cache (default `--conversation-cache-mib 2048`) | 2,147,483,648 |
 
@@ -273,7 +275,7 @@ For N slots, add these allowances to the base:
 
 At 1,048,576 positions in one slot, the base reservation before shared buffers, suffix index, host cache, and reserve is:
 
-- Default packed (`CRUCIBLE_EXACT=0`): `64,678,793,920` bytes with vision enabled (`60,785,914,560` bytes with `--no-vision`).
+- Default packed (`CRUCIBLE_EXACT=0`): `65,640,075,968` bytes with vision enabled (`61,747,196,608` bytes with `--no-vision`).
 - Exact weights (`CRUCIBLE_EXACT=1`): `71,933,318,400` bytes with vision enabled (`68,040,439,040` bytes with `--no-vision`).
 
 The host cache has one budget for all slots. Admission checks both host and device memory before it allocates the extra slots.

@@ -753,10 +753,11 @@ impl Batch {
                     let lookup =
                         if nano_rows { int_of(entry.job.payload.fields.get("lookup")).unwrap_or(0) } else { 0 };
                     // Only a single Nano slot can verify two lateral leaves. The engine
-                    // counts them as rows, not extra tokens in the response.
+                    // counts them as rows, not extra tokens in the response. Mirrors
+                    // TreeRows in kernels/tree_layout.h: depth 3..5 reserve two more rows.
                     let depth = entry.job.spec();
                     let proposals = match (nano_rows, self.streams, depth) {
-                        (true, 1, 4..=5) => depth + 2,
+                        (true, 1, 3..=5) => depth + 2,
                         (true, _, _) => depth.min(3),
                         _ => depth,
                     };

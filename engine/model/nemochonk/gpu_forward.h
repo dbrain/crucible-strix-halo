@@ -3,6 +3,7 @@
 #include "weights.h"
 #include "ops.h"
 #include "kernels/dsa.h"
+#include "deep_attention.h"
 #include "kernels/batch_decode.h"
 #include "../../layers/numerics.h"
 #include "../../layers/keyed_noise.h"
@@ -582,12 +583,19 @@ class Cache {
     const bool panel = !exact && (prefill || m > kLookupRows);
     const int splits = panel ? 2 : AttentionScratch::kSplits;
     const int limit = std::min(AttentionScratch::kScoreCount / context, 8 * AttentionScratch::kSplits / splits);
+    static_assert(8 * AttentionScratch::kSplits / 2 <= k::kDsaPanelQueries);
     // Split on absolute positions, not pass size. Appending to a restored
     // prefix must use the same reduction as prefilling it in one pass.
     using namespace k::dsa_detail;
     const int first = panel && !draft ? std::max(0, kPanelStart - pos) : m;
-    const int end = std::min(m, kPanelLimit - pos);
+    // Wide verify passes decode the prefix on every step. Expand it only up
+    // to kPanelLimit there. The forward pass sizes the scratch for the
+    // expanded prefix and the index panels (dsa_panel_bytes).
+    const int expand = prefill ? std::min(context, DeepGatherLimit()) : kPanelLimit;
+    const int end = std::min(m, expand - pos);
     auto* decoded = reinterpret_cast<Decoded*>(scratch);
+    auto* packed = reinterpret_cast<IndexPanel*>(decoded + std::max(expand, kPanelLimit));
+    bool keys_packed = false;
     if (first < end) {
       DecodeKV<<<(pos + end + 3) / 4, 256>>>(Target(), decoded, pos + end, dev_page_ids_);
       HIP_OK(hipGetLastError());
@@ -604,24 +612,19 @@ class Cache {
           if (draft) HIP_OK((k::launch_dsa_index_scores<6, true>(a->queries, Pages(), a->scores, batch, nullptr)));
           else HIP_OK((k::launch_dsa_index_scores<6, false>(a->queries, Pages(), a->scores, batch, nullptr)));
           MaskSiblings<<<m, 32>>>(a->scores, context, pos, fork);
-          HIP_OK(k::launch_dsa_select(a->scores, a->ids, batch, count, nullptr));
+          HIP_OK(k::launch_dsa_select(a->scores, a->ids, batch, count, nullptr, scratch));
         }
       } else if (context <= k::kDsaTopK) {
         ConsecutiveIds<<<dim3((count + 255) / 256, batch.queries), 256>>>(a->ids, count);
       } else {
-        if (tiled && context <= kPanelLimit) {
-          // Use the unused tail of the projection buffer. Keep the decoded
-          // prefix live until all the score batches finish this layer.
-          constexpr size_t panels = kPanelLimit / 16 + (kChunk + 3) / 4;
-          static_assert(kPanelLimit * sizeof(Decoded) + panels * sizeof(IndexPanel) <=
-                        size_t(k::kGdpInput) * kWidth * sizeof(uint16_t));
-          auto* packed = reinterpret_cast<IndexPanel*>(decoded + kPanelLimit);
-          HIP_OK(k::launch_dsa_panel_scores(a->queries + r, Pages(), a->scores, batch, packed, r == first, nullptr));
+        if (panel && !draft) {
+          HIP_OK(k::launch_dsa_panel_scores(a->queries + r, Pages(), a->scores, batch, packed, !keys_packed, nullptr));
+          keys_packed = true;
         } else {
           if (draft) HIP_OK((k::launch_dsa_index_scores<6, true>(a->queries + r, Pages(), a->scores, batch, nullptr)));
           else HIP_OK((k::launch_dsa_index_scores<6, false>(a->queries + r, Pages(), a->scores, batch, nullptr)));
         }
-        HIP_OK(k::launch_dsa_select(a->scores, a->ids, batch, count, nullptr));
+        HIP_OK(k::launch_dsa_select(a->scores, a->ids, batch, count, nullptr, panel ? nullptr : scratch));
       }
       auto attend = [&]<bool Prefill = false>(auto* rows) {
         HIP_OK(k::launch_dsa_mqa<Prefill>(q + r * 4096, rows, a->ids, out + r * 4096, nullptr, batch, count, splits,

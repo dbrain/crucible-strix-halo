@@ -48,6 +48,29 @@ Result Generate(EngineBackend& engine, SessionBackend& session, const OpenReques
     return result;
   }
 }
+std::vector<float> Score(SessionBackend& session, OpenRequest r, size_t cached) {
+  r.max_tokens = 1;
+  r.spec = 0;
+  if (session.Open(1,r).at(0).cached_tokens != cached) throw std::runtime_error("wrong prefix length for a score");
+  for (;;) {
+    auto events = session.PrefillBatch({1});
+    if (events.empty()) continue;
+    if (events.size() != 1 || events[0].kind != CRUCIBLE_EVENT_DONE || events[0].scores.size() != r.score_ids.size())
+      throw std::runtime_error("a score request must end with its scores only");
+    return events[0].scores;
+  }
+}
+// The scores are the logits the first sampled token came from, cold or read out of a restored prompt.
+void CompareScores(SessionBackend& session, OpenRequest r, const Result& reply, int vocab) {
+  r.score_ids = {reply.tokens[0], 2, 1000, vocab-1};
+  for (const auto& [control, cached] : {std::pair<const char*,size_t>{"auto",r.ids.size()}, {"bypass",0}}) {
+    r.cache_control = control;
+    const auto scores = Score(session,r,cached);
+    for (size_t i=0;i<scores.size();++i)
+      if (std::memcmp(&scores[i],&reply.logits[r.score_ids[i]],sizeof(float)))
+        throw std::runtime_error(std::string("score mismatch (") + control + ")");
+  }
+}
 void Compare(const Result& hot, const Result& cold) {
   for (size_t i=0;i<hot.logits.size();++i) {
     if (!std::isfinite(hot.logits[i]) || std::memcmp(&hot.logits[i],&cold.logits[i],sizeof(float)))
@@ -85,7 +108,8 @@ void Exercise(EngineBackend& engine, SessionBackend& session, int n) {
   }
   Compare(follow,Generate(engine,session,append,0));
   Compare(fork,Generate(engine,session,branch,0));
-  std::printf("PASS n=%d live, branch, exact retry\n",n);
+  CompareScores(session,first,reply,engine.Info().vocab);
+  std::printf("PASS n=%d live, branch, exact retry, scores\n",n);
 }
 }  // namespace
 int main(int argc,char** argv) try {

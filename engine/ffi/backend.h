@@ -98,6 +98,8 @@ struct OpenRequest {
   std::optional<ConstraintSpec> constraint;
   int constraint_from = -1;
   std::vector<RequestImage> images;
+  // With max_tokens 1: finish after the prompt with these ids' logits of its next token instead of sampling it.
+  std::vector<int> score_ids;
 };
 
 struct Event {
@@ -116,6 +118,7 @@ struct Event {
   size_t slot_device_bytes = 0, slot_checkpoint_bytes = 0;
   std::vector<TokenLogprob> logprobs;
   std::optional<ConstraintCounts> constraint_counts;
+  std::vector<float> scores;  // DONE of a score request
 };
 
 using Events = std::vector<Event>;
