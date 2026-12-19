@@ -113,15 +113,16 @@ struct DecodeProbe {
   }
 };
 
+template<int Bits>
 void CheckDecodeGrids() {
   std::vector<float> input(4*4096);
   for (size_t i=0;i<input.size();++i) input[i]=(int(i%1031)-515)*0.0017f;
   fixture::Buffer<float> src(input);
-  DecodeProbe q(384,kWidth,4), logits(96,kWidth,8), gate(kExperts,kWidth,8,true), down(kLatent,kWidth,5);
+  DecodeProbe q(384,kWidth,Bits,Bits==8), logits(96,kWidth,8), gate(kExperts,kWidth,8,true), down(kLatent,kWidth,5);
   DecodeProbe shared(384,kInner,5), up(384,kLatent,8);
   for (int m=1;m<=4;++m) {
     const float *x=src.ptr, *shortcut=src.ptr+128;
-    gpu::ProjectInput<4,5>({x,x,shortcut,q.Target(),{},{},logits.Target(),gate.Target(),down.Target()},m);
+    gpu::ProjectInput<Bits,5,true>({x,x,shortcut,q.Target(),{},{},logits.Target(),gate.Target(),down.Target()},m);
     q.Compare<true>(x,m);
     logits.Compare<true>(x,m);
     gate.Compare<false>(shortcut,m);
@@ -355,7 +356,10 @@ void CheckDraftCache() {
 int main() {
   CheckFusedMixture();
   CheckWideDecode();
-  CheckDecodeGrids();
+  CheckDecodeGrids<4>();
+  CheckDecodeGrids<5>();
+  CheckDecodeGrids<6>();
+  CheckDecodeGrids<8>();
   CheckOutputWide();
   CheckDenseFinish();
   CheckDenseAndEmbed();

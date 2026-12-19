@@ -60,6 +60,7 @@ struct Mock {
   uint64_t generation = 0, stale_id = 0;
   int batches = 0, draft_depth = 3;
   bool omit_last = false, early_token = false;
+  int solo_rows = 0;
 };
 // Each Rust integration test runs the plugin on a dedicated owner thread.
 thread_local Mock mock;
@@ -69,6 +70,9 @@ class Session final : public SessionBackend {
   SessionInfo Info() const override {
     const int rows=mock.config.slots==1 && mock.load.context==(1<<20) ? 4096 : 256;
     return {mock.config.slots, mock.load.context, mock.load.context > 256 ? rows : 16};
+  }
+  int PrefillRows() const override {
+    return mock.solo_rows && mock.active.size() <= 1 ? mock.solo_rows : Info().pass_rows;
   }
   bool Poisoned() const override { return mock.poisoned; }
   Events Open(uint64_t id, const OpenRequest& request) override {
@@ -88,6 +92,7 @@ class Session final : public SessionBackend {
     CHECK(!slot.generated && (decoders.empty() ? !part : every > 0 && part));
     ++mock.prefills;
     if (!decoders.empty()) part(VerifyStep(decoders));
+    slot.cursor += PrefillRows() - Info().pass_rows;
     if (mock.prefill_error) {
       Event error = Make(id, CRUCIBLE_EVENT_ERROR);
       error.message = "a \"quoted\" error\nline";
@@ -438,6 +443,19 @@ void AllSlots() {
   }
 }
 
+// A lone request's longer passes must move the reported cursor by what ran.
+void SoloPrefill() {
+  Test t({"--streams", "2", "--ctx", "4096", "--prefill", "16"});
+  mock.solo_rows = 1024;
+  std::string prompt = R"({"op":"open","request_id":1,"request":{"ids":[7)";
+  for (int i = 1; i < 1500; ++i) prompt += ",7";
+  t.Send(prompt + R"(],"max_tokens":1}})", "open");
+  t.Send(R"({"op":"prefill","request_id":1})", "prefill");
+  CHECK(t.lines.size() == 1 && t.lines.back().at("cursor") == "1024");
+  t.Send(R"({"op":"prefill","request_id":1})", "prefill");
+  CHECK(t.lines.back().at("cursor") == "1500" && mock.active.empty());
+}
+
 void MalformedPeer() {
   {
     Test t({"--streams", "2", "--ctx", "64"});
@@ -597,6 +615,7 @@ std::unique_ptr<EngineBackend> LoadEngineBackend(const LoadConfig& config) {
 
 int main() {
   Startup();
+  SoloPrefill();
   StartupErrors();
   RustRequest();
   ChunksAndCancellation();

@@ -70,14 +70,16 @@ __device__ __forceinline__ bool Q8Range(unsigned& wave,Projection p,const float*
   return false;
 }
 
-// GDP: Q4 QKV/gate + Q8 decay/beta. DSA: Q6 QKV + Q8 index key.
-// Draft DSA uses Q4 for all four. In each case the shortcut is already
+// GDP: Q4, Q5, Q6 or Q8 QKV/gate + Q8 decay/beta. DSA: Q6 QKV + Q8 index
+// key. Draft DSA uses Q4 for all four. In each case the shortcut is already
 // available, so the same grid can produce both routing inputs early.
-template<int Rows,int Bits,int Down>
+template<int Rows,int Bits,int Down,bool Gdp>
 __global__ void __launch_bounds__(k::linear::kNemoThreads) InputProjections(InputGrid p) {
   unsigned wave=blockIdx.x*k::linear::kWaves+threadIdx.x/32;
-  if (LowRange<Rows,Bits>(wave,p.main,p.x)) return;
-  if constexpr (Bits==4 && Down==5) {
+  if constexpr (Bits==8) {
+    if (Q8Range<Rows,true,true>(wave,p.main,p.x)) return;
+  } else if (LowRange<Rows,Bits>(wave,p.main,p.x)) return;
+  if constexpr (Gdp) {
     if (Q8Range<Rows,false,true>(wave,p.index,p.raw)) return;
   } else {
     if (LowRange<Rows,Bits>(wave,p.key,p.x) || LowRange<Rows,Bits>(wave,p.value,p.x)) return;
@@ -100,14 +102,15 @@ template<class Launch> inline void DecodeWidth(int rows,Launch launch) {
   HIP_OK(hipGetLastError());
 }
 
-template<int Bits,int Down>
+template<int Bits,int Down,bool Gdp=false>
 inline void ProjectInput(InputGrid p,int rows) {
+  static_assert(Gdp || Bits!=8);
   DecodeWidth(rows,[&]<int R>() {
-    constexpr int cols=k::g64::kLowCols<Bits,R>, panel=R==4 ? 2 : 1;
-    constexpr int index=Down==4 ? cols : Bits==4 ? 1 : panel;
+    constexpr int panel=R==4 ? 2 : 1, cols=Bits==8 ? panel : k::g64::kLowCols<Bits,R>;
+    constexpr int index=Gdp ? 1 : Down==4 ? cols : panel;
     const int waves=(p.main.w.n+p.key.w.n+p.value.w.n)/cols+p.index.w.n/index+
                     p.gate.w.n/panel+p.down.w.n/k::g64::kLowCols<Down,R>;
-    InputProjections<R,Bits,Down><<<waves/k::linear::kWaves,k::linear::kNemoThreads>>>(p);
+    InputProjections<R,Bits,Down,Gdp><<<waves/k::linear::kWaves,k::linear::kNemoThreads>>>(p);
   });
 }
 

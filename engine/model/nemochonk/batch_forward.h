@@ -223,7 +223,7 @@ inline void Network::DecodeBatch(std::span<const DecodeRow> rows,const AcceptRow
       DraftScores(Scores());
       gpu::SelectTarget(&a_->gpu,Scores(),1,selected_.data(),packets_.data(),slot_->race);
       return RankDraft(packets_[0],slot_->race,r.pos+step+1,step);
-    });
+    },tree_);
     return VerifyTree(r.pos,window,accept);
   }
   if (!metadata_.Data() || (!slots_[1] && rows.size()==1 && rows[0].lookup.empty()))

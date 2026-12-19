@@ -523,10 +523,11 @@ class NemoServe final : public ServeBackend {
       };
       const auto events = session_->Prefill(cmd.id, cmd.ids, cmd.every, part);
       CheckSession();
-      const bool partial = slot.prompt - slot.cursor > pass_rows_;
+      const size_t rows = session_->PrefillRows();
+      const bool partial = slot.prompt - slot.cursor > rows;
       if (events.empty()) {
         if (!partial) throw Failure(CRUCIBLE_E_ENGINE, "NemoChonk omitted a token or completion");
-        slot.cursor += pass_rows_;
+        slot.cursor += rows;
         cursor = slot.cursor;
         return std::nullopt;
       }

@@ -116,6 +116,9 @@ class SessionBackend {
   virtual bool Poisoned() const = 0;
   virtual Events Open(uint64_t id, const OpenRequest& request) = 0;
   virtual Events Prefill(uint64_t id, const std::vector<uint64_t>& decoders, int every, const PartCallback& part) = 0;
+  // The rows the next Prefill advances. Read it after Prefill returns, since
+  // an interleaved verify pass can finish other requests first.
+  virtual int PrefillRows() const { return Info().pass_rows; }
   // Multi-slot short-prefill batch; default falls back to sequential single-slot Prefill calls.
   virtual Events PrefillBatch(const std::vector<uint64_t>& ids) {
     Events all;

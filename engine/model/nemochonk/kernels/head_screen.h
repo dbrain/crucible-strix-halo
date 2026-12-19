@@ -193,7 +193,7 @@ static __global__ void Rescore(g64::Matrix hi,g64::Matrix lo,const float* x,cons
 // Reuse activation loads across several vocabulary rows and let each
 // batch row use the same 16-value FMA chains as the full low-bit path.
 template<int Rows>
-__global__ void Coarse(g64::Matrix a,const float* x,float* y,int rows) {
+__global__ void __launch_bounds__(128) Coarse(g64::Matrix a,const float* x,float* y,int rows) {
   constexpr bool packed=Rows>4;
   const unsigned row=(blockIdx.x*4+threadIdx.x/32)*g64::kLowCols<4,Rows,packed>;
   g64::LowDot<4,Rows,packed,false,true>(a,x,y,row,rows,vocab,false);

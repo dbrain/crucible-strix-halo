@@ -70,6 +70,7 @@ inline constexpr SwitchInfo kSwitches[] = {
   {"CRUCIBLE_MOE_TOP_K", K::kProfile, "unset", "layers", 0, 0, SR, "runtime MoE active experts per token override (moe_routing_config.h; default: checkpoint native top_k); valid range 1..min(num_experts, kernel_max)"},
   {"CRUCIBLE_MOE_WINDOW_PROBE", K::kBuild, "1", "exl3", 0, 0, N, "compile-time macro (moe_window_policy.h)"},
   {"CRUCIBLE_MTP_SIDECAR", K::kExactSpeed, "unset", "model", 0, 20, SR, "tuned MTP draft head file (read only; drafts only)"},
+  {"CRUCIBLE_NEMO_GDP_BITS", K::kProfile, "4", "model", 0, 0, SR, "NemoChonk GDP input projection width at load (weights.h): 4 (default), 5, 6 or 8 bits; wider costs decode bandwidth and moves KL to exact"},
   {"CRUCIBLE_PACKED_ROWS", K::kExactSpeed, "auto", "serve", 0, 20, SR, "packed verify rows: unset 16 from 4 decoders, else 8; 8..16 fixed"},
   {"CRUCIBLE_PERSISTENT_DECODE", K::kExactSpeed, "0", "layers", 0, 20, SR, "1: fuse Qwen4 int8 HC dots+mix (R=1..16) into a 36/40-WG resident persistent kernel (layers/persistent_decode.h); bitwise equal to unfused HcQ8Dots+HcQ8Mix; 0 (default) unfused"},
   {"CRUCIBLE_PERSISTENT_GDN", K::kNumerics, "off", "layers", 0, 0, SR, "1: persistent GDN kernel"},

@@ -331,6 +331,14 @@ void CheckTreeSampling() {
     return j==1 ? strong : diffuse;
   });
   assert(switch_path.fork.parent==0 && switch_path.fork.leaf==3);
+  // A 16-CU part pays more per verify row: a close race earns neither a
+  // chain nor a side row, and a weak first draft earns no row.
+  auto narrow=[](DraftPair first,DraftPair second) {
+    return PlanTree(6,[&](int j,int) { return j ? second : first; },kNarrowTree);
+  };
+  assert(narrow(close,strong).Input().size()==2);
+  assert(narrow(strong,strong).Input().size()==4 && narrow({7,8,.4f,.1f},strong).Input().size()==1);
+  assert(plan({7,8,.4f,.1f},strong).Input().size()>1);
   assert(root.fork.Child(root.Input(),0,8)==3 && root.fork.Child(root.Input(),1,8)==-1);
   assert(child.fork.Child(child.Input(),0,8)==-1 && child.fork.Child(child.Input(),1,8)==3);
   // Rejected siblings must never appear in an attention tile, even as holes.
@@ -584,6 +592,23 @@ void CheckPacked() {
   session.Close(2);
   session.Close(4);
   assert(!session.Poisoned());
+}
+// A lone request may use full prompt passes. Short passes only bound the
+// stall of other open requests.
+void CheckSoloPrefill() {
+  Packed model;
+  NemoSession session(model,8192,true,0,true,2);
+  OpenRequest r;
+  r.ids.assign(5000,7);
+  r.max_tokens = 1;
+  session.Open(1,r);
+  assert(session.Prefill(1,{},0,{}).empty() && model.banks[0].end==2048);
+  r.ids = {5};
+  session.Open(2,r);
+  assert(session.Prefill(1,{},0,{}).empty() && model.banks[0].end==2048+512);
+  session.Close(2);
+  assert(session.Prefill(1,{},0,{}).empty() && model.banks[0].end==2*2048+512);
+  assert(session.Prefill(1,{},0,{}).size()==2 && model.banks[0].end==5000);
 }
 void CheckInterleave() {
   Packed model;
@@ -881,6 +906,7 @@ int main() {
   assert(PlanDraft(2,4.f)==DraftAction::Last);
   CheckOwnership();
   CheckPacked();
+  CheckSoloPrefill();
   FuzzPacked();
   CheckInterleave();
   CheckBoundedClose();

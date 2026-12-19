@@ -229,6 +229,7 @@ For one stream with capacity C, reserve these bytes:
 | MTP KV and index | (1024 + 128 + 4) × C |
 | Reusable DSA workspace | 262,144 + 4 × C |
 | Fixed allowance for staging, GDP and working buffers | 922,746,880 |
+| Expanded prompt prefix and index panels beyond the fixed allowance | max(0, 1024 × min(max(C, 32,768), 262,144) + 12,288 × (⌈C/16⌉ + 64) − 113,246,208) |
 | Host snapshot prefix cache (default `--conversation-cache-mib 2048`) | 2,147,483,648 |
 
 Each live GDP bank uses 31,653,888 bytes. Eight rollback positions use 212.625 MiB per slot, including the shared history rows.
@@ -243,7 +244,7 @@ For N slots, add these allowances to the base:
 - `N × (64 × C bytes + 1 MiB)` for suffix indexes.
 - 32 MiB per slot if N exceeds one and resume is on.
 
-At 1,048,576 positions in one slot, the total is 67,756,274,944 bytes before the host cache and reserve.
+At 1,048,576 positions in one slot, the total is 68,717,556,992 bytes before the host cache and reserve.
 The default host cache increases this to 69,903,758,592 bytes.
 
 The host cache has one budget for all slots. Admission checks both host and device memory before it allocates the extra slots.

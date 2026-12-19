@@ -94,7 +94,14 @@ int main(int argc, char** argv) {
   StreamFixture();
   ScalePacking<false>();
   ScalePacking<true>();
-  assert(Reservation(1048576) == 67621008640ULL);
+  assert(Reservation(1048576) == 68582290688ULL);
+  setenv("CRUCIBLE_NEMO_GDP_BITS","6",1);
+  assert(GdpInputBits()==6 && Reservation(1048576) == 68582290688ULL+32*18432ULL*3072/4);
+  setenv("CRUCIBLE_NEMO_GDP_BITS","8",1);
+  assert(Reservation(1048576) == 68582290688ULL+32*(18432ULL*3072*15/32));
+  setenv("CRUCIBLE_NEMO_GDP_BITS","7",1);
+  rejects([] { GdpInputBits(); });
+  unsetenv("CRUCIBLE_NEMO_GDP_BITS");
   constexpr uint64_t mib = 1ULL << 20;
   constexpr uint64_t saved=32ULL*(8*24*64*128 + 10*16896)*sizeof(float);
   constexpr uint64_t packed=32ULL*262144*sizeof(float);

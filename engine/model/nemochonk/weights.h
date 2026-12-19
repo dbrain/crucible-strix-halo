@@ -5,6 +5,8 @@
 #include <deque>
 #include <memory>
 #include <new>
+#include "kernels/dsa.h"
+#include "../../switches.h"
 #ifdef __HIPCC__
 #include "../../gfx1151/common.h"
 #include "kernels/gdp.h"
@@ -68,9 +70,29 @@ class Buffer {
   uint8_t* ptr_ = nullptr;
 };
 
+// Prompt tiles hold the largest packed projection, or the expanded DSA
+// prefix and the index panels for the slot capacity. The fixed allowance
+// covers the projection.
+inline constexpr uint64_t kGdpInputCount = 18432ULL*kWidth, kProjectionTiles = kGdpInputCount*2;
+// A profile choice, read at load. Wider GDP input projections are the one
+// weight class that moves KL to exact (QUALITY.md) for more decode traffic.
+inline int GdpInputBits() {
+  const char* text=SwitchText("CRUCIBLE_NEMO_GDP_BITS");
+  if (!text) return 4;
+  const std::string value(text);
+  Require(value=="4" || value=="5" || value=="6" || value=="8","CRUCIBLE_NEMO_GDP_BITS needs 4, 5, 6 or 8");
+  return value[0]-'0';
+}
+inline constexpr uint64_t G64Bytes(uint64_t count, int bits) {
+  return count*bits/8 + count/(bits==8 ? 32 : 16);
+}
+inline uint64_t PromptTileBytes(int context) {
+  return std::max<uint64_t>(kProjectionTiles,kernels::dsa_panel_bytes(context));
+}
 inline uint64_t Reservation(int context) {
   Require(context > 0 && context <= kNemoContext, "context outside 1..1048576");
-  return kResident + kTables + (880ULL<<20) + 262144 + 6440ULL*context;
+  const uint64_t gdp=kGdp*(G64Bytes(kGdpInputCount,GdpInputBits())-G64Bytes(kGdpInputCount,4));
+  return kResident + kTables + (880ULL<<20) + 262144 + 6440ULL*context + PromptTileBytes(context) - kProjectionTiles + gdp;
 }
 // Admission at session creation covers only allocations after engine load.
 // Each additional slot holds a GDP bank, eight verification states, a draft
@@ -294,7 +316,7 @@ class Weights {
     };
     for (size_t i=0;i<kPattern.size();++i) if (kPattern[i]=='M') {
       const auto p="layers."+std::to_string(i)+".attention.";
-      auto input=grouped_[p+"input"].Allocate(kernels::kGdpInput,kWidth,4);
+      auto input=grouped_[p+"input"].Allocate(kernels::kGdpInput,kWidth,GdpInputBits());
       int first=0;
       for (auto part:{"wq","wk","wv","wo_gate"}) first+=append(p+part,input,first);
       auto logits=grouped_[p+"logits"].Allocate(kernels::kGdpLogits,kWidth);

@@ -117,9 +117,9 @@ class Network final : public Model {
       HIP_OK(hipMemsetAsync(&a_->gpu.output_done,0,sizeof(unsigned),nullptr));
       // The concatenated GDP input is the largest packed projection.
       static_assert(kernels::kGdpInput>=kDenseWidth);
-      static_assert(kernels::dsa_detail::kPanelLimit*sizeof(kernels::dsa_detail::Decoded) <=
-                    size_t(kernels::kGdpInput)*kWidth*sizeof(uint16_t));
-      tiles_.Allocate(size_t(kernels::kGdpInput)*kWidth*sizeof(uint16_t));
+      static_assert(size_t(kernels::kGdpInput)*kWidth*sizeof(uint16_t)==kProjectionTiles);
+      static_assert(kernels::dsa_select_workspace_bytes(kernels::kDsaRowsInBlock)<=kProjectionTiles);
+      tiles_.Allocate(PromptTileBytes(cap_));
       Buffer prepared(sizeof(wide_));
       auto* factors=reinterpret_cast<kernels::WideFactors*>(prepared.Data());
       for (size_t i=0;i<kPattern.size();++i) {
@@ -132,6 +132,11 @@ class Network final : public Model {
       Buffer::Fetch(wide_.data(),factors,sizeof(wide_));
       screen_.Allocate(kernels::screen::kBytes);
       HIP_OK(kernels::screen::Build(plan_.target_head,plan_.target_tail,Screen()));
+      int device;
+      hipDeviceProp_t props;
+      HIP_OK(hipGetDevice(&device));
+      HIP_OK(hipGetDeviceProperties(&props,device));
+      if (props.multiProcessorCount<=16) tree_=kNarrowTree;
     }
 #else
     scratch_.Allocate(dsa_scratch_bytes(capacity));
@@ -515,9 +520,13 @@ class Network final : public Model {
   void Bf(float* y, const float* x, Plain w, int m, int n, int k=kWidth, bool round=true) {
 #ifdef __HIPCC__
     if (!exact_) {
-      if (round && m%512==0 && k==1536 && w.q8.bits!=8) {
+      // Prompt projections are row-independent, and the generic and tile
+      // kernels share one ascending-K WMMA order. Tile the 512-row multiple.
+      if (round && k==1536 && w.q8.bits!=8 && m>=512) {
         auto* packed=reinterpret_cast<uint16_t*>(a_->gpu.prepared);
-        HIP_OK(kernels::g64::ProjectPanel(w.q8,x,y,m,packed,Tiles()));
+        const int tiled=m-m%512;
+        HIP_OK(kernels::g64::ProjectPanel(w.q8,x,y,tiled,packed,Tiles()));
+        if (tiled<m) HIP_OK(kernels::g64::Project<true>(w.q8,x+size_t(tiled)*k,y+size_t(tiled)*n,m-tiled,true));
       } else if (round) HIP_OK(kernels::g64::Project<true>(w.q8,x,y,m,prefill_,pass_!=nullptr));
       else HIP_OK(kernels::g64::Project<false>(w.q8,x,y,m,prefill_,pass_!=nullptr));
       return;
@@ -539,11 +548,14 @@ class Network final : public Model {
   void Mx(float* y, const float* prepared, Scaled w, int m) {
 #ifdef __HIPCC__
     if (exact_) HIP_OK(kernels::Mx8Project<true>(w.mx,prepared,y,m,w.n,true,nullptr));
-    else if (m%512==0 && w.q8.bits==6 && w.n>=kWidth) {
+    else if (m>=512 && w.q8.bits==6 && w.n>=kWidth) {
       // The Q and O projections fit alongside a second, transposed input.
       // Keep the original input intact for K and V.
       auto* packed=Tiles()+size_t(w.n)*w.q8.k;
-      HIP_OK(kernels::g64::ProjectPanel(w.q8,prepared,y,m,packed,Tiles()));
+      const int tiled=m-m%512;
+      HIP_OK(kernels::g64::ProjectPanel(w.q8,prepared,y,tiled,packed,Tiles()));
+      if (tiled<m)
+        HIP_OK(kernels::g64::Project<true>(w.q8,prepared+size_t(tiled)*w.q8.k,y+size_t(tiled)*w.n,m-tiled,true));
     } else HIP_OK(kernels::g64::Project<true>(w.q8,prepared,y,m,prefill_,pass_!=nullptr));
 #else
     Linear(y,prepared,w.weight,w.scales,m,w.n,w.k);
@@ -586,7 +598,7 @@ class Network final : public Model {
   void Recurrent(const RecurrentWeights& w, int m, int layer) {
 #ifdef __HIPCC__
     kernels::GdpRows io{};
-    const bool compact=!exact_ && layer && m%512==0 && !pass_ && !verifying_;
+    const bool compact=!exact_ && layer && m%512==0 && !pass_ && !verifying_ && w.input.bits==4;
     if (!exact_ && m%128==0) {
       auto* packed=reinterpret_cast<uint16_t*>(a_->gpu.prepared);
       // The first GDP layer reads the embedding without a residual update.
@@ -595,7 +607,7 @@ class Network final : public Model {
         if (compact) {
           auto* projected=reinterpret_cast<uint16_t*>(a_->expert_mid);
           HIP_OK(kernels::g64::ProjectGdpTiles(w.input,packed,projected,m,Tiles(),m<=2048));
-        } else HIP_OK(kernels::g64::ProjectTiles<true>(w.input,packed,a_->expert_mid,m,Tiles()));
+        } else HIP_OK(kernels::g64::ProjectPacked<true>(w.input,packed,a_->expert_mid,m,Tiles()));
       } else HIP_OK(kernels::g64::ProjectPanel(w.input,a_->x,a_->expert_mid,m,packed,Tiles()));
       HIP_OK(kernels::g64::ProjectLogits(w.logits,packed,a_->routing,m));
       io={a_->expert_mid,a_->routing,a_->heads,kernels::kGdpInput,kernels::kGdpLogits,kernels::kGdpOutput,true};
@@ -611,10 +623,19 @@ class Network final : public Model {
       // GDP and MoE run on separate layers. Reuse the two expert buffers
       // for the contiguous Q/K/V/gate and decay/beta projections.
       static_assert(kTop*kInner/2>=kernels::kGdpInput && kExperts>=kernels::kGdpLogits);
-      if (pass_ && m>6)
+      const int tiled=m-m%512;
+      if (tiled) {
+        auto* packed=reinterpret_cast<uint16_t*>(a_->gpu.prepared);
+        HIP_OK(kernels::g64::ProjectPanel(w.input,a_->x,a_->expert_mid,tiled,packed,Tiles()));
+        HIP_OK(kernels::g64::ProjectLogits(w.logits,packed,a_->routing,tiled));
+      }
+      const auto* rest=a_->x+size_t(tiled)*kWidth;
+      if (pass_ && m>6 && !w.input.panel)
         HIP_OK(kernels::g64::ProjectBf(w.input,a_->x,a_->expert_mid,m,reinterpret_cast<uint32_t*>(a_->gpu.prepared),true));
-      else HIP_OK(kernels::g64::Project<true>(w.input,a_->x,a_->expert_mid,m,prefill_,pass_!=nullptr));
-      HIP_OK(kernels::g64::Project<true>(w.logits,a_->x,a_->routing,m,prefill_,pass_!=nullptr));
+      else HIP_OK(kernels::g64::Project<true>(w.input,rest,a_->expert_mid+size_t(tiled)*kernels::kGdpInput,m-tiled,
+                                              prefill_,pass_!=nullptr));
+      HIP_OK(kernels::g64::Project<true>(w.logits,rest,a_->routing+size_t(tiled)*kernels::kGdpLogits,m-tiled,
+                                         prefill_,pass_!=nullptr));
       io={a_->expert_mid,a_->routing,a_->heads,kernels::kGdpInput,kernels::kGdpLogits,kernels::kGdpOutput,true};
     }
     const auto state = gpu::State(slot_->live.Data(),layer,false);
@@ -739,13 +760,23 @@ class Network final : public Model {
       HIP_OK((kernels::g64::ProjectPanel<true,true>(w.w2.q8,a_->mid,a_->update,m,packed,Tiles())));
       return;
     }
-#endif
+    // The packed BF16 pair output fills less than the FP32 rows it precedes.
+    const int tiled=exact_ || w.w1.q8.bits!=5 || w.w2.q8.bits!=5 ? 0 : m-m%512;
+    if (tiled) {
+      HIP_OK(kernels::g64::ProjectDensePair(w.w1.q8,w.w2.q8,a_->x,a_->update,tiled,
+                                           reinterpret_cast<uint16_t*>(a_->gpu.prepared),
+                                           reinterpret_cast<uint16_t*>(a_->mid),Tiles(),a_->gpu.dense_activation));
+      if (tiled==m) return;
+    }
+    const int rows=m-tiled;
+    float* mid=a_->mid+size_t(tiled)*w.w1.n;
+    Mx(mid,Prepare(a_->x+size_t(tiled)*kWidth,rows*kWidth),w.w1,rows);
+    const int count=rows*w.w1.n;
+    kernels::linear::InputKernel<true><<<count/256,256>>>(mid,a_->gpu.prepared,count,true);
+    Mx(a_->update+size_t(tiled)*kWidth,a_->gpu.prepared,w.w2,rows);
+#else
     Mx(a_->mid,Prepare(a_->x,m*kWidth),w.w1,m);
     const int count=m*w.w1.n;
-#ifdef __HIPCC__
-    kernels::linear::InputKernel<true><<<count/256,256>>>(a_->mid,a_->gpu.prepared,count,true);
-    Mx(a_->update,a_->gpu.prepared,w.w2,m);
-#else
     Ops::Activate(a_->mid,count);
     Mx(a_->update,a_->mid,w.w2,m);
 #endif
@@ -870,6 +901,7 @@ class Network final : public Model {
   TreeFork fork_{};
   bool compacted_=false;
   bool verifying_ = false, prefill_ = false;
+  TreeCosts tree_ = kWideTree;
 #else
   Buffer scratch_;
 #endif

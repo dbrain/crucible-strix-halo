@@ -84,12 +84,16 @@ struct TreeWindow {
 // Eight sampled requests took about 14 ms/token. Another target row
 // cost about 3 ms. Score each node by the chance of reaching it. A sibling
 // reuses a draft score. Extending the chain also costs a draft pass.
+// On a 16-CU gfx1150 an AR pass reads the same bytes at a third of the
+// bandwidth: about 52 ms, plus about 14 ms per extra row. Ask more of it.
+struct TreeCosts { float first, extend, extra; };
+inline constexpr TreeCosts kWideTree{.25f,.45f,.22f}, kNarrowTree{.45f,.7f,.45f};
 template<class Propose>
-TreeWindow PlanTree(int root,Propose propose) {
+TreeWindow PlanTree(int root,Propose propose,TreeCosts costs=kWideTree) {
   TreeWindow w;
   w.tokens[0]=root;
   const auto a=propose(0,root);
-  constexpr float first=.25f, extend=.45f, extra=.22f;
+  const auto [first,extend,extra]=costs;
   if (a.primary<first) return w;
   w.Append(a.first);
   const auto b=a.primary>=extend ? propose(1,a.first) : DraftPair{};

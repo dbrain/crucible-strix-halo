@@ -19,6 +19,26 @@ const POINTERS: u64 = 475_136;
 const WORKSPACE: u64 = 880 * MIB; // Includes the extra 2K prefill rows, GDP and loader staging.
 const DSA_ROWS: u64 = 8 * (528 + 132) + (1024 + 132); // FP8 target, BF16 draft, FP8 index per layer.
 const DSA_SCRATCH: u64 = 262_144;
+// Mirror PromptTileBytes and GdpInputBits in engine/model/nemochonk/weights.h.
+const GDP_INPUT: u64 = 18_432 * 3_072;
+const GDP_LAYERS: u64 = 32;
+const PROJECTION_TILES: u64 = GDP_INPUT * 2;
+
+fn g64_bytes(count: u64, bits: u64) -> u64 {
+    count * bits / 8 + count / if bits == 8 { 32 } else { 16 }
+}
+
+fn gdp_input_bits() -> Result<u64, String> {
+    match std::env::var("CRUCIBLE_NEMO_GDP_BITS").ok().as_deref() {
+        None => Ok(4),
+        Some(v @ ("4" | "5" | "6" | "8")) => Ok(v.parse().unwrap_or(4)),
+        Some(_) => Err("CRUCIBLE_NEMO_GDP_BITS needs 4, 5, 6 or 8.".into()),
+    }
+}
+
+fn prompt_tile_excess(ctx: u64) -> u64 {
+    (ctx.clamp(32_768, 262_144) * 1024 + (ctx.div_ceil(16) + 64) * 12_288).saturating_sub(PROJECTION_TILES)
+}
 
 // Header size without length, payload size, and digest of the length and header.
 const SHARDS: [(u64, u64, &str); 4] = [
@@ -67,7 +87,9 @@ pub fn resident_bytes(ctx: i64) -> Result<u64, String> {
         return Err(format!("NemoChonk needs --ctx in 1..={MAX_CONTEXT}."));
     }
     // The bound above keeps both operations within u64. The DSA scratch uses one f32 per position.
-    Ok(TEXT_AND_MTP + POINTERS + WORKSPACE + DSA_SCRATCH + (DSA_ROWS + 4) * ctx as u64)
+    let gdp = GDP_LAYERS * (g64_bytes(GDP_INPUT, gdp_input_bits()?) - g64_bytes(GDP_INPUT, 4));
+    let ctx = ctx as u64;
+    Ok(TEXT_AND_MTP + POINTERS + WORKSPACE + DSA_SCRATCH + (DSA_ROWS + 4) * ctx + prompt_tile_excess(ctx) + gdp)
 }
 
 pub fn admit(host: &HostMemory, ctx: i64, reserve_mib: i64, cache_mib: i64) -> Result<(), String> {

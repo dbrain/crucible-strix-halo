@@ -295,9 +295,6 @@ static __global__ void __launch_bounds__(256) GdpProduct(Matrix matrix, const ui
   readWeights(0);
 #pragma unroll 1
   for (int j = 0; j < k / 32; j += 2) {
-    U32x4 rb[4];
-#pragma unroll
-    for (int i = 0; i < 4; ++i) rb[i] = GdpUnpack(weights[i], scale);
 #pragma unroll
     for (int slice = 0; slice < 2; ++slice) {
       PanelSync();
@@ -305,13 +302,15 @@ static __global__ void __launch_bounds__(256) GdpProduct(Matrix matrix, const ui
       for (int i = 0; i < 4; ++i) a[i / 2][t / 128 + i % 2 * 2][t % 128] = ra[i];
       if (!slice) {
 #pragma unroll
-        for (int i = 0; i < 4; ++i) b[half][i][bank(stripe)] = rb[i];
+        for (int i = 0; i < 4; ++i) b[half][i][bank(stripe)] = GdpUnpack(weights[i], scale);
         readWeights(j + 2);
       }
       read(j + slice + 1);
       PanelSync();
 #pragma unroll
       for (int p = 0; p < 4; p += 2) {
+        // Keep the next fragment set out of registers until this one is consumed.
+        __builtin_amdgcn_sched_barrier(0);
         Short16 bb[4];
 #pragma unroll
         for (int h = 0; h < 4; ++h) bb[h] = Join(b[slice], bank(c0 + h), p);

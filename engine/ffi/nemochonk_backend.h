@@ -54,6 +54,11 @@ class NemoSession final : public ffi::SessionBackend {
     const int rows = model_.PassRows();
     return {int(slots_.size()),capacity_,slots_.size()==1 ? rows : std::min(rows,512)};
   }
+  // Short passes only bound the stall of other open requests.
+  int PrefillRows() const override {
+    const auto open = std::count_if(slots_.begin(),slots_.end(),[](const Slot& s) { return s.id!=0; });
+    return open>1 ? Info().pass_rows : model_.PassRows();
+  }
   bool Poisoned() const override { return poisoned_; }
   void Settle() override {
     Guard([&] { model_.Synchronize(); return Events{}; });
@@ -206,7 +211,7 @@ class NemoSession final : public ffi::SessionBackend {
     model_.Select(s.index);
     if (!s.cursor) model_.Reset();
     auto prompt = std::span<const int>(s.request.ids);
-    const int end = std::min(s.cursor+Info().pass_rows,int(prompt.size()));
+    const int end = std::min(s.cursor+PrefillRows(),int(prompt.size()));
     const bool final = end==int(prompt.size());
     if (s.cache.host) {
       // A capture can split the pass, but the externally reported cursor

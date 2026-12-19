@@ -33,7 +33,12 @@ inline void Network::DecodeGdp(const RecurrentWeights& w,int m,int layer,const E
     grid.gate={next->gate.q8,a_->routing};
     grid.down={next->down.q8,a_->down};
   }
-  gpu::ProjectInput<4,5>(grid,m);
+  switch (w.input.bits) {
+    case 4: gpu::ProjectInput<4,5,true>(grid,m); break;
+    case 5: gpu::ProjectInput<5,5,true>(grid,m); break;
+    case 6: gpu::ProjectInput<6,5,true>(grid,m); break;
+    default: gpu::ProjectInput<8,5,true>(grid,m);
+  }
   kernels::GdpRows io{a_->expert_mid,a_->beta,a_->heads,kernels::kGdpInput,kernels::kGdpLogits,
                       kernels::kGdpOutput,true};
   const auto state=gpu::State(slot_->live.Data(),layer,false);

@@ -80,6 +80,16 @@ __global__ void __launch_bounds__(256) Panel3072(Matrix a,const Input* x,float* 
       x+first*3072,y+first*a.n,min(rows-first,128),a.n,3072,a.n,false);
 }
 
+// Q8 projections read the packed prompt panel directly. The other widths
+// expand their weights into tiles first.
+template<bool Round>
+inline hipError_t ProjectPacked(Matrix a,const uint16_t* packed,float* y,int rows,uint16_t* tile) {
+  if (a.bits!=8) return ProjectTiles<Round>(a,packed,y,rows,tile);
+  if (!a.panel || a.k!=3072 || a.n%128 || rows<=0 || rows%128) return hipErrorInvalidValue;
+  Panel3072<Round,true><<<dim3(a.n/128,rows/128),256>>>(a,packed,y,rows);
+  return hipGetLastError();
+}
+
 // Each 128-row strip reuses the same activations across 144 GDP output
 // tiles. Match the LDS plane order so every wave reads a contiguous strip.
 template<int K,bool Prepare,bool Activate>
@@ -167,14 +177,22 @@ inline hipError_t ProjectPanel(Matrix a,const float* x,float* y,int rows,uint16_
     PackPanel<K,Prepare,Activate><<<rows*K/2048,256>>>(x,packed);
     auto status=hipGetLastError();
     if (status!=hipSuccess) return status;
-    if (tile && a.bits!=8 && rows%512==0) return ProjectTiles<Round>(a,packed,y,rows,tile);
+    // The tile and panel kernels share the 128-row packed layout and the
+    // ascending-K WMMA order, so the 512-row multiple can take the tiles.
+    const int tiled=tile && a.bits!=8 ? rows-rows%512 : 0;
+    if (tiled) {
+      status=ProjectTiles<Round>(a,packed,y,tiled,tile);
+      if (status!=hipSuccess || tiled==rows) return status;
+    }
     if constexpr (!Round) return hipErrorInvalidValue;
-    dim3 grid(a.n/128,rows/128);
-    if (a.bits==4) LowPanel<4><<<grid,256>>>(a,packed,y);
-    else if (a.bits==5) LowPanel<5><<<grid,256>>>(a,packed,y);
-    else if (a.bits==6) LowPanel<6><<<grid,256>>>(a,packed,y);
-    else if constexpr (K==3072) Panel3072<true,true><<<grid,256>>>(a,packed,y,rows);
-    else PackedDense<K><<<grid,256>>>(a,packed,y);
+    const auto* rest=packed+size_t(tiled)*K;
+    y+=size_t(tiled)*a.n;
+    dim3 grid(a.n/128,(rows-tiled)/128);
+    if (a.bits==4) LowPanel<4><<<grid,256>>>(a,rest,y);
+    else if (a.bits==5) LowPanel<5><<<grid,256>>>(a,rest,y);
+    else if (a.bits==6) LowPanel<6><<<grid,256>>>(a,rest,y);
+    else if constexpr (K==3072) Panel3072<true,true><<<grid,256>>>(a,rest,y,rows-tiled);
+    else PackedDense<K><<<grid,256>>>(a,rest,y);
     return hipGetLastError();
   };
   if ((a.panel || a.bits!=8) && a.k==3072) return launch.template operator()<3072>();
