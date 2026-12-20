@@ -3,6 +3,7 @@
 #include "weights.h"
 #include "ops.h"
 #include "kernels/dsa.h"
+#include "deep_attention.h"
 #include "kernels/batch_decode.h"
 #include "../../layers/numerics.h"
 #include "../../layers/keyed_noise.h"
@@ -771,18 +772,19 @@ class Cache {
     using namespace k::dsa_detail;
     const bool panel = !exact && (prefill || m > kLookupRows);
     const int splits = panel ? 2 : AttentionScratch::kSplits;
-    // Beyond the decoded prefix, swap scratch roles. Scores can use the entire idle projection
-    // buffer. A single window fits in the old score space and expires before MQA writes partials.
-    // A pass straddling the boundary still needs its decoded rows, so keep the original layout.
-    const bool wide = pos >= kPanelLimit && k::dsa_use_windowed_panel_scores(panel, draft, scratch != nullptr, context, m);
-    constexpr int capacity = size_t(k::kGdpInput) * kWidth * sizeof(uint16_t) / sizeof(float);
-    const int limit = std::min((wide ? capacity : AttentionScratch::kScoreCount) / context, 8 * AttentionScratch::kSplits / splits);
-    auto* scores = wide ? reinterpret_cast<float*>(scratch) : a->scores;
+    const int limit = std::min(AttentionScratch::kScoreCount / context, 8 * AttentionScratch::kSplits / splits);
+    static_assert(8 * AttentionScratch::kSplits / 2 <= k::kDsaPanelQueries);
     // Split on absolute positions, not pass size. Appending to a restored
     // prefix must use the same reduction as prefilling it in one pass.
     const int first = panel && !draft ? std::max(0, kPanelStart - pos) : m;
-    const int end = std::min(m, kPanelLimit - pos);
+    // Wide verify passes decode the prefix on every step. Expand it only up
+    // to kPanelLimit there. The forward pass sizes the scratch for the
+    // expanded prefix and the index panels (dsa_panel_bytes).
+    const int expand = prefill ? std::min(context, DeepGatherLimit()) : kPanelLimit;
+    const int end = std::min(m, expand - pos);
     auto* decoded = reinterpret_cast<Decoded*>(scratch);
+    auto* packed = reinterpret_cast<IndexPanel*>(decoded + std::max(expand, kPanelLimit));
+    bool keys_packed = false;
     if (first < end) {
       DecodeKV<<<(pos + end + 3) / 4, 256>>>(static_cast<const k::DsaKvRow*>(kv_), decoded, pos + end, dev_page_ids_, dev_kv_segs_);
       HIP_OK(hipGetLastError());
@@ -799,30 +801,19 @@ class Cache {
           if (draft) HIP_OK((k::launch_dsa_index_scores<6, true>(a->queries, pages_, a->scores, batch, nullptr)));
           else HIP_OK((k::launch_dsa_index_scores<6, false>(a->queries, pages_, a->scores, batch, nullptr)));
           MaskSiblings<<<m, 32>>>(a->scores, context, pos, fork);
-          HIP_OK(k::launch_dsa_select(a->scores, a->ids, batch, count, nullptr));
+          HIP_OK(k::launch_dsa_select(a->scores, a->ids, batch, count, nullptr, scratch));
         }
       } else if (context <= k::kDsaTopK) {
         ConsecutiveIds<<<dim3((count + 255) / 256, batch.queries), 256>>>(a->ids, count);
       } else {
-        const bool single_panel = tiled && context <= kPanelLimit;
-        const bool window_panel =
-            k::dsa_use_windowed_panel_scores(panel, draft, scratch != nullptr, context, batch.queries);
-        if (single_panel || window_panel) {
-          constexpr size_t panels = k::dsa_panel_scratch_panels(kPanelLimit, kChunk);
-          static_assert(kPanelLimit * sizeof(Decoded) + panels * sizeof(IndexPanel) <=
-                        size_t(k::kGdpInput) * kWidth * sizeof(uint16_t));
-          constexpr size_t window = k::dsa_panel_scratch_panels(kNemoContext, kChunk, kPanelWindow);
-          static_assert(window <= panels && window * sizeof(IndexPanel) <= sizeof(a->scores));
-          static_assert(alignof(AttentionScratch) >= alignof(IndexPanel));
-          auto* packed = wide ? reinterpret_cast<IndexPanel*>(a->scores)
-                              : reinterpret_cast<IndexPanel*>(decoded + kPanelLimit);
-          HIP_OK(k::launch_dsa_panel_scores(a->queries + r, pages_, scores, batch, packed,
-                                            window_panel || r == first, nullptr, window_panel ? kPanelWindow : 0));
+        if (panel && !draft) {
+          HIP_OK(k::launch_dsa_panel_scores(a->queries + r, pages_, a->scores, batch, packed, !keys_packed, nullptr));
+          keys_packed = true;
         } else {
-          if (draft) HIP_OK((k::launch_dsa_index_scores<6, true>(a->queries + r, pages_, scores, batch, nullptr)));
-          else HIP_OK((k::launch_dsa_index_scores<6, false>(a->queries + r, pages_, scores, batch, nullptr)));
+          if (draft) HIP_OK((k::launch_dsa_index_scores<6, true>(a->queries + r, pages_, a->scores, batch, nullptr)));
+          else HIP_OK((k::launch_dsa_index_scores<6, false>(a->queries + r, pages_, a->scores, batch, nullptr)));
         }
-        HIP_OK(k::launch_dsa_select(scores, a->ids, batch, count, nullptr));
+        HIP_OK(k::launch_dsa_select(a->scores, a->ids, batch, count, nullptr, panel ? nullptr : scratch));
       }
       auto attend = [&]<bool Prefill = false, class Row>() {
         HIP_OK((k::launch_dsa_mqa<Prefill, Row>(q + r * 4096, static_cast<const Row*>(kv_), a->ids, out + r * 4096, nullptr, batch, count, splits,

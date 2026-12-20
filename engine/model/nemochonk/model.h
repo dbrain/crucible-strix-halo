@@ -103,6 +103,10 @@ class Model {
   // Backends with different decode arithmetic rebase only the new tail before reuse.
   virtual bool NeedsRebase() const { return false; }
   virtual void SavePrompt() {}
+  // Keep the checkpoint state of position pos when a prompt pass crosses it,
+  // so Transfer(pos) and ExtractGdpCheckpoint read it after the pass. False:
+  // the caller must end a pass at pos instead. A negative pos clears it.
+  virtual bool MarkCapture(int /*pos*/) { return false; }
   virtual void FinishTail(std::span<const int>, int, bool) {}
   virtual void Save() = 0;
   virtual void Rollback(std::span<const int> kept, int pos) = 0;

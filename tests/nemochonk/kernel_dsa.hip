@@ -94,7 +94,7 @@ void fill(std::vector<float>& values, std::mt19937& rng) {
   for (float& v : values) v = (int(rng() % 257) - 128) / 64.0f;
 }
 
-void select_test(int n, int k, hipStream_t stream) {
+void select_test(int n, int k, hipStream_t stream, bool relu = false) {
   nk::DsaBatch batch{5, n, std::max(-1, n - 5)};
   std::vector<float> scores(size_t(n) * 5);
   std::mt19937 rng(177);
@@ -104,6 +104,13 @@ void select_test(int n, int k, hipStream_t stream) {
     scores[2 * n + p] = p % 9 ? -float(p) : dsa_ref::inf;
     scores[3 * n + p] = p % 3 ? -dsa_ref::inf : std::numeric_limits<float>::quiet_NaN();
     scores[4 * n + p] = std::bit_cast<float>(uint32_t(rng()));
+    if (relu) {
+      // Index scores: ReLU zeros, then a smooth positive tail and repeats.
+      const float u = float(rng() % 100000) / 100000.0f;
+      scores[p] = u < 0.6f ? 0.0f : std::exp(8.0f * u);
+      scores[n + p] = u < 0.3f ? -0.0f : std::ldexp(1.0f + float(rng() % 64) / 64, int(rng() % 20) - 10);
+      scores[2 * n + p] = float(rng() % 5000) * 0.125f;
+    }
   }
   Buffer<float> device_scores(scores);
   Buffer<int> ids(size_t(5) * k);
@@ -115,6 +122,10 @@ void select_test(int n, int k, hipStream_t stream) {
   }
   HIP_DSA(nk::launch_dsa_select(device_scores.data, ids.data, batch, k, stream));
   check(got == ids.read(stream), "deterministic selection");
+  Buffer<uint8_t> workspace(nk::dsa_select_workspace_bytes(batch.queries));
+  HIP_DSA(hipMemsetAsync(ids.data, 0x5a, ids.bytes(), stream));
+  HIP_DSA(nk::launch_dsa_select(device_scores.data, ids.data, batch, k, stream, workspace.data));
+  check(got == ids.read(stream), "split selection");
 }
 
 // Compare every bit with the signed 64-bit index. Include a partial page,
@@ -165,6 +176,11 @@ void panel_index_test(hipStream_t stream, int n, int rows, bool bench) {
     r += width;
   }
   check(!std::memcmp(scores.read(stream).data(), control.data(), scores.bytes()), "WMMA index split parity");
+  for (int width : {1, 5, nk::kDsaRowsInBlock}) {
+    Buffer<float> part(n * width);
+    HIP_DSA(nk::launch_dsa_index_scores(q.data, keys.data, part.data, {width, n, batch.first}, stream));
+    check(!std::memcmp(part.read(stream).data(), control.data(), part.bytes()), "index rows-in-block parity");
+  }
   if (bench) {
     dsa_bench::ColdAbba timing(stream);
     timing.run("index context=16384 queries=256 scalar/WMMA+pack", size_t(n) * 132, scan);
@@ -329,6 +345,50 @@ void index_test(hipStream_t stream) {
   }
   HIP_DSA(nk::launch_dsa_index_scores<0>(query, pages.data, scores.data, batch, stream));
   compare("index cache hint", scores.read(stream), result, 0);
+}
+
+// Paged and draft-shifted keys: the rows-in-block path must match the per-row path.
+template <bool DraftShift>
+void paged_index_test(hipStream_t stream) {
+  constexpr int n = 2115, pages_count = (n + 63) / 64, wide = nk::kDsaRowsInBlock + 1;
+  std::mt19937 rng(43);
+  std::vector<nk::DsaIndexPage> pages(pages_count);
+  std::vector<nk::DsaIndexQuery> query(wide);
+  for (auto& page : pages) {
+    for (auto& key : page.k) for (auto& b : key) b = uint8_t(rng() % 256) & 0xfe;
+    for (auto& s : page.scale) s = std::ldexp(1.0f, int(rng() % 9) - 4);
+  }
+  for (auto& q : query) {
+    for (auto& head : q.q) for (auto& b : head) b = uint8_t(rng() % 256) & 0xfe;
+    for (auto& w : q.weight) w = (int(rng() % 65536) - 32768) * 1.231e-7f;
+  }
+  std::vector<int32_t> ids(pages_count);
+  for (int i = 0; i < pages_count; ++i) ids[i] = pages_count - 1 - i;
+  std::vector<nk::DsaIndexPage> physical(pages_count);
+  for (int i = 0; i < pages_count; ++i) physical[ids[i]] = pages[i];
+  Buffer<nk::DsaIndexQuery> q(query);
+  Buffer<nk::DsaIndexPage> keys(physical);
+  Buffer<int32_t> table(ids);
+  Buffer<float> all(size_t(n) * wide), few(size_t(n) * (wide - 1));
+  const int first = n - wide - 1;
+  HIP_DSA((nk::launch_dsa_index_scores<6, DraftShift>(q.data, keys.data, all.data, {wide, n, first, table.data}, stream)));
+  HIP_DSA((nk::launch_dsa_index_scores<6, DraftShift>(q.data, keys.data, few.data, {wide - 1, n, first, table.data},
+                                                       stream)));
+  check(!std::memcmp(few.read(stream).data(), all.read(stream).data(), few.bytes()), "paged rows-in-block parity");
+
+  constexpr int split = pages_count / 2;
+  std::vector<nk::DsaIndexPage*> segment_table(nk::kDsaSegmentTableSlots, nullptr);
+  segment_table[0] = keys.data;
+  segment_table[1] = keys.data + split;
+  for (auto& id : ids) id = id < split ? id : (1 << nk::kDsaSegShift) | (id - split);
+  Buffer<nk::DsaIndexPage*> segments(segment_table);
+  Buffer<int32_t> segment_ids(ids);
+  Buffer<float> segmented(size_t(n) * (wide - 1));
+  nk::DsaBatch batch{wide - 1, n, first, segment_ids.data};
+  batch.idx_segs = segments.data;
+  HIP_DSA((nk::launch_dsa_index_scores<6, DraftShift>(q.data, nullptr, segmented.data, batch, stream)));
+  check(!std::memcmp(segmented.read(stream).data(), all.read(stream).data(), segmented.bytes()),
+        "segmented rows-in-block parity");
 }
 
 // A lost positive residual changes the last selected ID, not just the score error.
@@ -622,12 +682,18 @@ int main(int argc, char** argv) {
   HIP_DSA(nk::launch_dsa_index_scores(nullptr, nullptr, nullptr, {0, 0, -1}, stream));
   check(nk::launch_dsa_select(nullptr, nullptr, {1, 2, 0}, 2049, stream) == hipErrorInvalidValue,
         "oversize top-k");
-  for (int n : {0, 1, 2048, 2057, 65541}) select_test(n, 2048, stream);
+  for (int n : {0, 1, 2048, 2057, 16384, 65541, 200003}) {
+    select_test(n, 2048, stream);
+    select_test(n, 2048, stream, true);
+  }
   select_test(479, 1, stream);
   index_test(stream);
+  paged_index_test<false>(stream);
+  paged_index_test<true>(stream);
   panel_index_test(stream, 2115, 19, false);
   panel_index_test(stream, 16384, 256, bench);
   panel_window_test(stream);
+  panel_index_test(stream, 70001, 51, false);
   for (int stride : {16, 1}) {
     index_cutoff_test(stream, stride, 1, 0x1p-13f);
     index_cutoff_test(stream, stride, 448, 0x1p-9f);  // Largest and smallest nonzero E4M3FN values.

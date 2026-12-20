@@ -914,12 +914,12 @@ set_target_properties(crucible_plugin_nemochonk_host PROPERTIES OUTPUT_NAME cruc
 add_hip_tu(nemochonk_backend engine/ffi/nemochonk_backend.cc NEMO_FORWARD -x hip)
 set(NEMO_OBJECTS "")
 set(NEMO_GPU_TESTS "")
-foreach(op IN ITEMS linear gdp dsa ops parity g64 kld batch_decode tree vision)
+foreach(op IN ITEMS linear gdp dsa ops parity g64 kld batch_decode tree vision vision_attention vision_gemm)
   set(obj "")
   if(op STREQUAL "parity")
     set(obj ${NEMO_OBJECTS})
     add_hip_tu(nemochonk_parity_check tests/nemochonk/parity.cc test_obj -x hip)
-  elseif(op STREQUAL "g64" OR op STREQUAL "batch_decode")
+  elseif(op MATCHES "^(g64|batch_decode|vision_attention|vision_gemm)$")
     add_hip_tu(nemochonk_${op}_check tests/nemochonk/kernel_${op}.hip test_obj)
   else()
     add_hip_tu(nemochonk_${op}_check tests/nemochonk/test_${op}.hip test_obj)
@@ -953,7 +953,7 @@ add_custom_command(OUTPUT "${NEMO_SO}"
 add_custom_target(crucible_plugin_nemochonk DEPENDS "${NEMO_SO}")
 
 # Exercise private APIs without adding exports to the shared object.
-foreach(unit IN ITEMS rollback cache lookup unified_kv)
+foreach(unit IN ITEMS rollback cache lookup unified_kv persist)
   add_library(nemochonk_${unit}_driver OBJECT EXCLUDE_FROM_ALL tests/nemochonk/test_${unit}.cc)
   set(NEMO_CHECK "${CMAKE_BINARY_DIR}/bin/nemochonk_${unit}_gpu")
   add_custom_command(OUTPUT "${NEMO_CHECK}"
@@ -971,7 +971,7 @@ foreach(unit IN ITEMS rollback cache lookup unified_kv)
   add_custom_target(nemochonk_${unit}_gpu DEPENDS "${NEMO_CHECK}")
 endforeach()
 
-foreach(unit IN ITEMS loader ops session plugin linear gdp dsa serve ablation)
+foreach(unit IN ITEMS loader ops session plugin linear gdp dsa serve ablation spill_store)
   set(check nemochonk_${unit}_test)
   add_executable(${check} tests/nemochonk/test_${unit}.cc)
   target_compile_options(${check} PRIVATE -UNDEBUG)

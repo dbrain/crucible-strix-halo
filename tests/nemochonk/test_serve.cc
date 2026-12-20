@@ -112,6 +112,14 @@ class Session final : public SessionBackend {
     }
     slot.cursor += chunk;
     if (!mock.early_token && slot.cursor < slot.request.ids.size()) return {};
+    if (!slot.request.score_ids.empty()) {
+      auto done = Make(id, CRUCIBLE_EVENT_DONE);
+      done.prompt_tokens = slot.request.ids.size();
+      done.stopped = true;
+      for (const int token : slot.request.score_ids) done.scores.push_back(token * 0.5f - 1);
+      mock.active.erase(id);
+      return {done};
+    }
     return Generate(id, {1});
   }
   Events Step(const std::vector<uint64_t>& ids) override {
@@ -600,6 +608,18 @@ void DeepTree() {
   }
 }
 
+void Scores() {
+  Test t;
+  t.Send(R"({"op":"open","request_id":1,"request":{"ids":[1,2,3],"max_tokens":1,"score_ids":[5,262143]}})", "open");
+  CHECK(mock.active.at(1).request.score_ids == std::vector<int>({5, 262143}));
+  t.Send(R"({"op":"prefill","request_id":1})", "prefill");
+  CHECK(t.lines[0].at("event") == "\"done\"" && t.lines[0].at("finish_reason") == "\"stop\"");
+  CHECK(t.lines[0].at("completion_tokens") == "0" && t.lines[0].at("scores") == "[1.5,131070.5]");
+  for (const std::string fields : {R"("ids":[1],"max_tokens":2,"score_ids":[5])", R"("ids":[1],"max_tokens":1,"score_ids":[])",
+                                   R"("ids":[1],"max_tokens":1,"score_ids":[262144])"})
+    t.Bad(R"({"op":"open","request_id":2,"request":{)" + fields + "}}", "open", true);
+}
+
 void Rejections() {
   Test t;
   for (const std::string fields : {R"("ids":[])", R"("ids":[-1])", R"("ids":[262144])", R"("ids":[4294967297])",
@@ -713,6 +733,7 @@ int main() {
   UncontendedMultiSlotPrefill();
   AllSlots();
   MalformedPeer();
+  Scores();
   ExplicitStops();
   LongPrompt();
   DeepTree();

@@ -497,6 +497,7 @@ engine/model/nemochonk/dsa.hip	engine/model/nemochonk/dsa.hip	model/nemochonk	FP
 engine/model/nemochonk/vision.h	engine/model/nemochonk/vision.h	model/nemochonk	Pixtral vision encoder weight plan and CPU reference.	Tests: tests/nemochonk/test_vision_parity.py.
 engine/model/nemochonk/vision_cache.h	engine/model/nemochonk/vision_cache.h	model/nemochonk	Image validation, staging and digest-verified prefix cache helpers.	Tests: tests/nemochonk/test_session.cc, tests/nemochonk/test_serve.cc.
 engine/model/nemochonk/vision_gpu.h	engine/model/nemochonk/vision_gpu.h	model/nemochonk	Zero-spill Wave32 HIP vision encoder, workspace and override scatter.	Tests: tests/nemochonk/test_vision.hip.
+engine/model/nemochonk/deep_attention.h	engine/model/nemochonk/deep_attention.h	model/nemochonk	Prompt attention mode past 32K keys.	CRUCIBLE_NEMO_DEEP_ATTN.
 engine/ffi/nemochonk_backend.h	engine/ffi/nemochonk_backend.h	ffi	Sampling, verification and session lifecycle.	Tests: tests/nemochonk/.
 engine/ffi/nemochonk_cache.h	engine/ffi/nemochonk_cache.h	ffi	Tenant-scoped live slot and host snapshots.	Tests: tests/nemochonk/.
 engine/ffi/nemochonk_backend.cc	engine/ffi/nemochonk_backend.cc	ffi	Model loader and engine binding.	Tests: tests/nemochonk/.
@@ -508,6 +509,8 @@ engine/model/nemochonk/kernels/formats.h	engine/model/nemochonk/kernels/formats.
 engine/model/nemochonk/kernels/g32.h	engine/model/nemochonk/kernels/g32.h	model/nemochonk/kernels	Mixed projection packing, Wave32 verification and tiled BF16 WMMA.	Tests: tests/nemochonk/kernel_g64.hip.
 engine/model/nemochonk/kernels/g64.h	engine/model/nemochonk/kernels/g64.h	model/nemochonk/kernels	Symmetric Q8 and Q4 pack, Wave32 decode and BF16 WMMA projection.	Tests: tests/nemochonk/kernel_g64.hip.
 engine/model/nemochonk/kernels/gdp.h	engine/model/nemochonk/kernels/gdp.h	model/nemochonk/kernels	Fused 3-Householder GDP recurrence and prefill kernels.	Tests: tests/nemochonk/kernel_gdp.hip.
+engine/model/nemochonk/kernels/vision_attention.h	engine/model/nemochonk/kernels/vision_attention.h	model/nemochonk/kernels	WMMA attention for the vision tower.	Tests: tests/nemochonk/kernel_vision_attention.hip.
+engine/model/nemochonk/kernels/vision_gemm.h	engine/model/nemochonk/kernels/vision_gemm.h	model/nemochonk/kernels	BF16 WMMA GEMM for the vision tower.	Tests: tests/nemochonk/kernel_vision_gemm.hip.
 engine/model/nemochonk/kernels/huffman.h	engine/model/nemochonk/kernels/huffman.h	model/nemochonk/kernels	Host Wave32 BF16 Huffman encoder and table builder.	Tests: tests/nemochonk/kernel_huffman_test.cc.
 engine/model/nemochonk/kernels/huffman_device.h	engine/model/nemochonk/kernels/huffman_device.h	model/nemochonk/kernels	Device Wave32 BF16 Huffman-in-LDS GEMV and row expander.	Tests: bench/nemochonk_kernels/huffman.hip.
 engine/model/nemochonk/kernels/huffman_wave.h	engine/model/nemochonk/kernels/huffman_wave.h	model/nemochonk/kernels	Wave32 BF16 Huffman bitstream lane layout helpers.	Tests: tests/nemochonk/kernel_huffman_test.cc.

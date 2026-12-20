@@ -1626,7 +1626,172 @@ void CheckGpuCountersRefreshInBackground() {
   fs::remove_all(drm);
   std::puts("NemoChonk GPU counters refresh in the background passed");
 }
+struct PersistMock final : Packed {
+  int restore_kv_calls = 0;
+  bool SupportsPagedKv() const override { return true; }
+  uint32_t ConfigureKvPool(uint32_t requested_pages, int n, bool live) override {
+    Configure(n, live);
+    return requested_pages;
+  }
+  void BindSlotPages(int, std::span<const int32_t>) override {}
+  void CopyOverflowToPage(int, int32_t, int, bool) override {}
+  void ExtractGdpCheckpoint(int slot, uint8_t* dst) override {
+    std::memset(dst, 0, crucible::kNemoGdpCheckpointBytes);
+    std::memcpy(dst, &banks[slot].state, sizeof(uint32_t));
+    std::memcpy(dst + 4, &banks[slot].end, sizeof(int));
+  }
+  void RestoreGdpCheckpoint(int slot, const uint8_t* src) override {
+    std::memcpy(&banks[slot].state, src, sizeof(uint32_t));
+    std::memcpy(&banks[slot].end, src + 4, sizeof(int));
+  }
+  void ExtractKvPage(int32_t pid, uint8_t* dst) override {
+    std::memset(dst, uint8_t(pid + 17), crucible::kNemoPagePayloadBytes);
+  }
+  void RestoreKvPage(int32_t, const uint8_t*) override { ++restore_kv_calls; }
+  void TransferPartialTail(int, int, int rem, uint8_t* host, bool restore, bool) override {
+    if (!restore) std::memset(host, uint8_t(rem), 16);
+  }
+};
+
+struct PersistRun {
+  size_t cached = 0;
+  std::vector<int> tokens;
+};
+
+PersistRun RunPersist(NemoSession& session, uint64_t id, const OpenRequest& r) {
+  PersistRun run;
+  run.cached = session.Open(id, r).front().cached_tokens;
+  for (bool prefill = true;; prefill = false) {
+    const auto events = prefill ? session.PrefillBatch({id}) : session.Step({id});
+    for (const auto& e : events) {
+      if (e.kind == CRUCIBLE_EVENT_TOKEN) run.tokens.push_back(e.token);
+      if (e.kind == CRUCIBLE_EVENT_DONE) return run;
+    }
+  }
+}
+
+OpenRequest PersistPrompt(int seed) {
+  OpenRequest r;
+  for (int i = 0; i < 150; ++i) r.ids.push_back(100 + (seed * 131 + i * 7) % 900);
+  r.max_tokens = 4;
+  r.default_stop = false;
+  return r;
+}
+
+size_t PersistFiles(const std::string& dir, std::string_view ext) {
+  if (!std::filesystem::exists(dir)) return 0;
+  size_t n = 0;
+  for (auto& e : std::filesystem::recursive_directory_iterator(dir)) n += e.path().extension() == ext;
+  return n;
+}
+
+void PersistDamage(const std::string& dir, std::string_view ext, bool truncate) {
+  for (auto& e : std::filesystem::recursive_directory_iterator(dir)) {
+    if (e.path().extension() != ext) continue;
+    if (truncate) {
+      std::filesystem::resize_file(e.path(), std::filesystem::file_size(e.path()) / 2);
+      continue;
+    }
+    std::FILE* f = std::fopen(e.path().c_str(), "r+b");
+    std::fseek(f, 4096, SEEK_SET);
+    std::fputc(0x5a, f);
+    std::fclose(f);
+  }
+}
+
+void CheckStatePersist() {
+  const std::string dir = "/tmp/crucible-nemo-persist-" + std::to_string(::getpid());
+  std::filesystem::remove_all(dir);
+  auto with = [&](const std::string& state_dir, auto&& body) {
+    PersistMock model;
+    NemoPagedOptions opts;
+    opts.kv_pool_pages = 64;
+    opts.state_dir = state_dir;
+    opts.state_disk_gib = 1;
+    NemoSession session(model, 512, true, 128, true, 1, {}, opts);
+    body(session, model);
+  };
+  const OpenRequest p = PersistPrompt(0);
+  PersistRun cold;
+  with(dir, [&](NemoSession& s, PersistMock&) { cold = RunPersist(s, 1, p); });
+  assert(cold.cached == 0 && cold.tokens.size() == 4);
+  assert(PersistFiles(dir, ".kvp") == 2 && PersistFiles(dir, ".ogc") >= 1);
+
+  with(dir, [&](NemoSession& s, PersistMock& m) {
+    const auto hit = RunPersist(s, 1, p);
+    assert(hit.cached == p.ids.size() && hit.tokens == cold.tokens && m.restore_kv_calls == 2);
+  });
+
+  auto evict = [&](const std::string& state_dir) {
+    size_t cached = 0;
+    with(state_dir, [&](NemoSession& s, PersistMock&) {
+      assert(RunPersist(s, 1, p).tokens == cold.tokens);
+      for (int seed = 1; seed <= 3; ++seed) RunPersist(s, 1 + seed, PersistPrompt(seed));
+      const auto again = RunPersist(s, 9, p);
+      assert(again.tokens == cold.tokens);
+      cached = again.cached;
+    });
+    return cached;
+  };
+  assert(evict("") == 0);
+  assert(evict(dir) == p.ids.size());
+
+  PersistDamage(dir, ".ogc", true);
+  with(dir, [&](NemoSession& s, PersistMock&) {
+    const auto miss = RunPersist(s, 1, p);
+    assert(miss.cached == 0 && miss.tokens == cold.tokens);
+  });
+  assert(PersistFiles(dir, ".ogc") >= 1);
+  PersistDamage(dir, ".kvp", false);
+  with(dir, [&](NemoSession& s, PersistMock& m) {
+    const auto miss = RunPersist(s, 1, p);
+    assert(miss.cached == 0 && miss.tokens == cold.tokens && m.restore_kv_calls == 0);
+  });
+  // A damaged file is found only when a lookup reaches it, so healing the chain past the first bad block takes a turn.
+  with(dir, [&](NemoSession& s, PersistMock&) { assert(RunPersist(s, 1, p).tokens == cold.tokens); });
+  with(dir, [&](NemoSession& s, PersistMock&) { assert(RunPersist(s, 1, p).cached == p.ids.size()); });
+  std::filesystem::remove_all(dir);
+  std::puts("NemoChonk restart-persistent prefix cache test passed");
+}
+
+// gufo runs a prompt as its own request, then reopens the same ids to decode. Releasing the prompt can evict
+// its pages while their writes to the state dir are still queued; the reopen must still find every token.
+void CheckReopenDuringPendingWrites() {
+  for (const size_t prompt_tokens : {150, 192, 400}) {
+    const std::string dir = "/tmp/crucible-nemo-reopen-" + std::to_string(::getpid());
+    std::filesystem::remove_all(dir);
+    {
+      PersistMock model;
+      NemoPagedOptions opts;
+      opts.kv_pool_pages = 16;
+      opts.state_dir = dir;
+      opts.state_disk_gib = 1;
+      opts.state_disk_write_delay_ms = 5;
+      NemoSession session(model, 512, true, 256, true, 1, {}, opts);
+      uint64_t id = 0;
+      for (int seed = 0; seed < 8; ++seed) {
+        OpenRequest prompt;
+        for (size_t i = 0; i < prompt_tokens; ++i) prompt.ids.push_back(100 + int((seed * 131 + i * 7) % 900));
+        prompt.default_stop = false;
+        prompt.max_tokens = 0;
+        RunPersist(session, ++id, prompt);
+        OpenRequest decode = prompt;
+        decode.max_tokens = 4;
+        const auto reopened = RunPersist(session, ++id, decode);
+        if (reopened.cached != prompt_tokens) {
+          std::fprintf(stderr, "reopen of %zu tokens (seed %d) reused %zu\n", prompt_tokens, seed, reopened.cached);
+          std::abort();
+        }
+      }
+      assert(session.PagePool()->Stats().cold_evictions > 0);
+    }
+    std::filesystem::remove_all(dir);
+  }
+  std::puts("NemoChonk reopen during pending state writes passed");
+}
 int main() {
+  CheckStatePersist();
+  CheckReopenDuringPendingWrites();
   CheckLookup();
   for (int width=1;width<=kMaxSlots;++width) {
     assert(UseBatchDraft(width,true)==(width<=8));
@@ -2434,7 +2599,7 @@ int main() {
       session.FlushSpills();
       assert(session.PagePool()->Counts().cold_cached_pages == 0);
       assert(session.PagePool()->Counts().free_pages == 8);
-      assert(model.extract_kv_calls == 4);
+      assert(model.extract_kv_calls == 2);
 
       // 5. Reopen stock prompt -> reloads BOTH pages + GDP checkpoint from SSD with SHA-256 verification!
       auto ev_reload = session.Open(4, r_cont);
