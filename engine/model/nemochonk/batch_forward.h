@@ -183,7 +183,7 @@ inline void Network::CommitBatch(std::span<const DecodeRow> rows,const gpu::Wind
 
 inline void Network::VerifyTree(int pos,TreeWindow window,MoeRoute route,const AcceptRows& accept) {
   const auto fork=window.fork;
-  Require(!exact_ && !slots_[1] && pos>0 && window.Valid() && pos<=cap_-window.count,
+  Require(!exact_ && pos>0 && window.Valid() && pos<=cap_-window.count,
           "invalid tree window");
   for (int token:window.Input()) Require(token>=0 && token<kVocab,"invalid tree input");
   Save();
@@ -214,6 +214,8 @@ inline void Network::VerifyTree(int pos,TreeWindow window,MoeRoute route,const A
     fork_={};
     logit_rows_=depth+1;
     CommitPath(window.Input().first(logit_rows_),pos,true,last,fork);
+    // Head kept the last verified row, which the target can reject.
+    if (slot_->prior.Data()) Buffer::Copy(slot_->prior.Data(),a_->logits+depth*kVocab,kVocab*sizeof(float));
   } catch (...) {
     fork_={};
     verifying_=false;
@@ -224,11 +226,11 @@ inline void Network::VerifyTree(int pos,TreeWindow window,MoeRoute route,const A
 }
 
 inline void Network::DecodeBatch(std::span<const DecodeRow> rows,const AcceptRows& accept) {
-  if (!exact_ && metadata_.Data() && !slots_[1] && rows.size()==1 && rows[0].depth>=3 &&
+  if (!exact_ && metadata_.Data() && rows.size()==1 && rows[0].depth>=3 &&
       rows[0].mtp && rows[0].lookup.empty()) {
     const auto& r=rows.front();
-    Require(!r.slot && r.depth<=kTreeDepth && r.pos>0 && r.pos<cap_-r.depth,"invalid tree span");
-    Select(0);
+    Require(r.slot>=0 && r.slot<kMaxSlots && slots_[r.slot] && r.depth<=kTreeDepth && r.pos>0 && r.pos<cap_-r.depth,"invalid tree span");
+    Select(r.slot);
     Race gather=slot_->race;
     if (!gather.temperature) { gather.temperature=1; gather.margin=-6; }
     bool paired_step1=false;
@@ -261,7 +263,8 @@ inline void Network::DecodeBatch(std::span<const DecodeRow> rows,const AcceptRow
     };
     const bool allow_pair=r.pos+2<cap_;
     const auto window=PlanTree2(r.token,propose_one,propose_pair,r.depth,
-                                std::min(cap_-r.pos,TreeRows(r.depth)),allow_pair);
+                                std::min(cap_-r.pos,TreeRows(r.depth)),allow_pair,
+                                compute_units_<=16 ? kNarrowTree : TreeCosts{});
     return VerifyTree(r.pos,window,r.route,accept);
   }
   if (!metadata_.Data() || (!slots_[1] && rows.size()==1 && rows[0].lookup.empty()))

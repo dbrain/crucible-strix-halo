@@ -53,6 +53,9 @@ struct NemoPagedOptions {
   int state_disk_gib = 64;
   int state_disk_write_gib_per_day = 300;
   int state_disk_write_delay_ms = 0;
+  // Writes each finished sequence through, with its off-grid checkpoints. Those resume closer to the end than
+  // the last page boundary, so the extra passes that capture the boundary state are skipped. Needs state_dir.
+  bool persist_sequences = true;
 };
 
 class NemoSession final : public ffi::SessionBackend {
@@ -73,6 +76,7 @@ class NemoSession final : public ffi::SessionBackend {
     // Captured at, or later named by, cache_prefix_tokens or shared_prefix_tokens: an explicit
     // branch point that other requests resume from. Supersede never drops it; the LRU budget can.
     bool branch_point = false;
+    bool persisted = false;
   };
   struct Slot {
     int index = 0, cursor = 0, last = 0;
@@ -96,6 +100,7 @@ class NemoSession final : public ffi::SessionBackend {
     std::vector<ImageInput> images;
     std::vector<StagedImage> staged_images;
     std::vector<EncodedImageSpan> encoded_images;
+    int capture = 0;
   };
  public:
   NemoSession(Model& model, int capacity, bool draft, int cache_mib=0, bool resume=false, int slots=1,
@@ -135,7 +140,8 @@ class NemoSession final : public ffi::SessionBackend {
       pcfg.spill.max_rate_bytes_per_sec = uint64_t(256) << 20;
       pcfg.spill.burst_bytes = uint64_t(512) << 20;
       pcfg.spill.max_pending_pages = 256;
-      pcfg.spill.max_pending_bytes = uint64_t(128) << 20;
+      // A turn's write-through (its new pages plus two ~32 MB recurrent checkpoints) is queued at once.
+      pcfg.spill.max_pending_bytes = uint64_t(512) << 20;
       pcfg.spill.thermal_gate_enabled = true;
       pcfg.spill.max_nvme_temp_c = 73.0;
       kv_pool_ = std::make_unique<KvPagePool>(pcfg);
@@ -155,6 +161,7 @@ class NemoSession final : public ffi::SessionBackend {
         thermal_.StartSampler();
         const PoolClock init_clk = NowClock();
         kv_pool_->RestoreDailyWrittenBytes(init_clk.day_id, spill_store_->ReadDailyLedger(init_clk.day_id));
+        persist_sequences_ = paged_opts.persist_sequences;
       }
       paged_ = true;
     } else {
@@ -338,6 +345,15 @@ class NemoSession final : public ffi::SessionBackend {
     const PoolClock clk = NowClock();
     return KvSpillWriter{*kv_pool_, *spill_store_, clk, model_, gdp_store_}.Proven(max_pages);
   }
+  void SpillEvicted(const EnqueuedSpillDesc& item, const PoolClock& clk) {
+    KvSpillWriter writer{*kv_pool_, *spill_store_, clk, model_, gdp_store_};
+    if (spill_store_->HasPersisted(SpillKind::Page, item.key)) {
+      writer.Checkpoint(item);
+      spill_store_->CompleteUnwritten(item.page_id);
+    } else {
+      writer.Evicted(item);
+    }
+  }
   size_t SpillColdPages(size_t max_pages) {
     if (!paged_ || !kv_pool_) return 0;
     DrainSpillCompletions();
@@ -351,7 +367,7 @@ class NemoSession final : public ffi::SessionBackend {
       auto enqueued = kv_pool_->DrainEnqueuedSpills();
       if (spill_store_) {
         for (const auto& item : enqueued) {
-          KvSpillWriter{*kv_pool_, *spill_store_, clk, model_, gdp_store_}.Evicted(item);
+          SpillEvicted(item, clk);
         }
       }
       ReclaimEvictedGdpCheckpoints();
@@ -409,6 +425,9 @@ class NemoSession final : public ffi::SessionBackend {
     Check(std::all_of(r.ids.begin(), r.ids.end(), Valid) &&
           std::all_of(r.stop_ids.begin(), r.stop_ids.end(), Valid), "invalid token ID");
     Check(r.spec >= 0 && r.spec <= kTreeDepth && (!r.spec || draft_), "MTP depth must be enabled and at most five");
+    Check(r.score_ids.empty() || (r.max_tokens == 1 && !r.constraint && !r.top_logprobs &&
+                                  std::all_of(r.score_ids.begin(), r.score_ids.end(), Valid)),
+          "a score request needs max_tokens 1, no constraint or logprobs, and valid token IDs");
     Check(r.cache_control=="auto" || r.cache_control=="refresh" || r.cache_control=="bypass", "invalid cache policy");
     Check(r.cache_prefix_tokens >= 0 && size_t(r.cache_prefix_tokens) <= r.ids.size() &&
           r.shared_prefix_tokens >= 0 && size_t(r.shared_prefix_tokens) <= r.ids.size(), "invalid cache prefix");
@@ -483,6 +502,7 @@ class NemoSession final : public ffi::SessionBackend {
           (counts_pre.free_pages > 0 || counts_pre.cold_cached_pages > 0)) {
         ReloadSpilledPrefixPages(pool_tenant, eff.ids, img_spans, imgs);
       }
+      if (eff.cache_control == "auto" && spill_store_) ReloadPersistedOffGrid(pool_tenant, eff.ids, imgs, img_spans);
       if (eff.cache_control == "auto") {
         paged_match = FindPagedMatch(pool_tenant, eff.ids, imgs, img_spans, best_off, best_full_cid);
       }
@@ -672,7 +692,7 @@ class NemoSession final : public ffi::SessionBackend {
       race={o.temperature,o.temperature*(std::log(o.min_p)-1e-6),o.seed};
     }
     // Greedy grammar rejection can still request a full projection from the saved hidden row.
-    race.screen=!s.request.top_logprobs && (!o.HostDraw() || race.temperature>0);
+    race.screen=!s.request.top_logprobs && s.request.score_ids.empty() && (!o.HostDraw() || race.temperature>0);
     return race;
   }
   static MoeRoute RouteFor(const sampling::Phases& phases, sampling::Phase phase) {
@@ -689,10 +709,14 @@ class NemoSession final : public ffi::SessionBackend {
     if (s.cache.host) {
       // A capture can split the pass, but the externally reported cursor
       // must advance by a whole chunk even if two frontiers lie inside it.
+      // The last frontier inside the pass is kept during it when the model
+      // can, so the rows after it do not stream the weights a second time.
       int a = s.request.cache_prefix_tokens, b = s.request.shared_prefix_tokens;
       if (a>b) std::swap(a,b);
       for (int prefix : {a,b}) {
-        if (s.cursor<prefix && prefix<end) PrefillTo(s,prompt,prefix,false);
+        if (s.cursor>=prefix || prefix>=end || prefix==s.capture) continue;
+        if (prefix==b && model_.MarkCapture(prefix)) s.capture = prefix;
+        else PrefillTo(s,prompt,prefix,false);
       }
     }
     const auto& phases=s.request.phases;
@@ -704,7 +728,10 @@ class NemoSession final : public ffi::SessionBackend {
       if (stop<end) PrefillTo(s,prompt,end,final);
     } else PrefillTo(s,prompt,end,final);
     if (final && s.cache.live && s.request.max_tokens>1) model_.SavePrompt();
-    if (final && s.request.max_tokens) Emit(s,out,0);
+    if (final && s.request.max_tokens) {
+      if (s.request.score_ids.empty()) Emit(s,out,0);
+      else Score(s);
+    }
     s.progress.prefill_seconds += Seconds(start);
     if (final) Finish(s,out);
   }
@@ -714,7 +741,7 @@ class NemoSession final : public ffi::SessionBackend {
     const auto precedes = [grid](int boundary) {
       return boundary > grid && boundary - grid < int(kKvPageTokens);
     };
-    const bool capture_grid = paged_ && s.cache.host && grid > s.cursor &&
+    const bool capture_grid = paged_ && !persist_sequences_ && s.cache.host && grid > s.cursor &&
         (precedes(int(prompt.size())) || precedes(s.request.cache_prefix_tokens) ||
          precedes(s.request.shared_prefix_tokens)) && ClampCachedTokens(grid, s.images) == grid;
     if (s.cursor<end) {
@@ -766,9 +793,14 @@ class NemoSession final : public ffi::SessionBackend {
       }
       if (split) {
         // Recurrent state belongs to the exact row. Capture before the partial page changes it.
-        const auto start = Clock::now();
-        CapturePagedCheckpoint(s, prompt.first(grid), s.images, s.request.cache_control == "refresh", true);
-        s.progress.capture_seconds += Seconds(start);
+        if (s.capture && s.capture < grid) {
+          Checkpoint(s, prompt.first(s.capture));
+          s.capture = 0;
+        }
+        if (s.capture == grid) s.capture = 0;
+        model_.MarkCapture(-1);
+        Checkpoint(s, prompt.first(grid), true);
+        if (s.capture) model_.MarkCapture(s.capture);
         run_span(chunk.subspan(first.size()), grid, want_logits);
       }
       if (!s.images.empty()) {
@@ -783,17 +815,26 @@ class NemoSession final : public ffi::SessionBackend {
       s.cache.RememberImages(s.images, size_t(end));
       s.cursor = end;
     } else if (s.request.max_tokens) model_.Readout();
-    const bool grid_only = capture_grid && grid == end;
-    const bool branch = end == s.request.cache_prefix_tokens || end == s.request.shared_prefix_tokens;
-    if (s.cache.host && (grid_only || final || branch)) {
-      auto start = Clock::now();
-      if (paged_) {
-        CapturePagedCheckpoint(s, prompt.first(end), s.images, s.request.cache_control == "refresh",
-                               grid_only || branch);
-      }
-      else cache_.Capture(s.cache,prompt.first(end),s.images,s.request.cache_control=="refresh");
-      s.progress.capture_seconds += Seconds(start);
+    if (s.capture) {
+      Checkpoint(s, prompt.first(s.capture));
+      model_.MarkCapture(-1);
+      s.capture = 0;
     }
+    const bool grid_only = capture_grid && grid == end;
+    if (s.cache.host && (grid_only || final || end==s.request.cache_prefix_tokens || end==s.request.shared_prefix_tokens))
+      Checkpoint(s, prompt.first(end), grid_only);
+  }
+  void Checkpoint(Slot& s, std::span<const int> ids, bool keep = false) {
+    auto start = Clock::now();
+    const int n = int(ids.size());
+    const bool refresh = s.request.cache_control == "refresh";
+    if (paged_) {
+      CapturePagedCheckpoint(s, ids, s.images, refresh,
+                             keep || n == s.request.shared_prefix_tokens || n == s.request.cache_prefix_tokens);
+    } else {
+      cache_.Capture(s.cache, ids, s.images, refresh);
+    }
+    s.progress.capture_seconds += Seconds(start);
   }
   void Release(Slot& s) {
     const auto start = Clock::now();
@@ -826,6 +867,8 @@ class NemoSession final : public ffi::SessionBackend {
     s.pool_seq_id = 0;
     s.admit_order = 0;
     s.spilled_pages = 0;
+    if (s.capture) model_.MarkCapture(-1);
+    s.capture = 0;
     s.lookup.reset();
     s.grammar.reset();
     s.dead_end = false;
@@ -842,6 +885,15 @@ class NemoSession final : public ffi::SessionBackend {
       return sampling::FromCandidates(std::move(candidates),active).KeyedSample(active.seed,position);
     }
     return sampling::Draw(model_.Logits(row),active,s.history,position);
+  }
+  void Score(Slot& s) {
+    const auto row = model_.Logits(0);
+    s.progress.scores.clear();
+    for (const int id : s.request.score_ids) {
+      if (!std::isfinite(row[id])) throw std::runtime_error("non-finite score logit");
+      s.progress.scores.push_back(row[id]);
+    }
+    s.progress.stopped = true;
   }
   void Emit(Slot& s, Events& out, int row) {
     const auto& active = s.request.phases.Active(s.options,s.phase.phase);
@@ -1199,7 +1251,7 @@ class NemoSession final : public ffi::SessionBackend {
     auto enqueued = kv_pool_->DrainEnqueuedSpills();
     if (spill_store_) {
       for (const auto& item : enqueued) {
-        KvSpillWriter{*kv_pool_, *spill_store_, clk, model_, gdp_store_}.Evicted(item);
+        SpillEvicted(item, clk);
       }
     }
     // Relocate active pages out of the retiring segment and update device page tables.
@@ -1360,7 +1412,7 @@ class NemoSession final : public ffi::SessionBackend {
         if (c.ids.size() / kKvPageTokens == blocks && c.last_full_key == key && PrefixMatches(c.ids, tokens) &&
             CachedImagesMatch(c.images, inputs, c.ids.size())) return true;
       }
-      return false;
+      return !spill_store_->OffGridLengths(PageKey{tenant, key.prefix_block_hash, BlockDigest{}}).empty();
     });
     if (keys.empty()) return;
     uint32_t parent_node = plan.matched_nodes.empty() ? kInvalidTreeNode : plan.matched_nodes.back();
@@ -1436,7 +1488,8 @@ class NemoSession final : public ffi::SessionBackend {
         const auto image = ComputeBlockImageDigest(img_spans, b * kKvPageTokens, kKvPageTokens);
         const PageKey key{tenant, plan.matched_hashes[b], image};
         std::vector<uint8_t> bytes;
-        if (!spill_store_->TryReloadGdpCheckpoint(key, bytes, kNemoGdpCheckpointBytes)) continue;
+        if (!spill_store_->AwaitWritten(SpillKind::Gdp, key) ||
+            !spill_store_->TryReloadGdpCheckpoint(key, bytes, kNemoGdpCheckpointBytes)) continue;
         const auto id = ++next_gdp_ckpt_id_;
         if (!kv_pool_->AttachGdpCheckpointByKey(key, uint32_t(n), id, kNemoGdpCheckpointBytes)) continue;
         StoreGdpPayload(id, std::move(bytes));
@@ -1709,7 +1762,7 @@ class NemoSession final : public ffi::SessionBackend {
     // Off-grid boundary: share all full 64-token pages zero-copy; save ONLY O(1) GDP + <= 63 tail rows!
     const int page_idx = int(n / kKvPageTokens);
     const size_t tail_bytes_len = PartialTailBytes(page_idx, rem);
-    const size_t charge = size_t(kNemoGdpCheckpointBytes) + tail_bytes_len + ids.size_bytes() + sizeof(OffGridCheckpoint);
+    const size_t charge = OffGridCharge(n, tail_bytes_len);
     const size_t eff_budget = std::max<size_t>(cache_budget_bytes_, resume_ ? (2 * charge) : 0);
     if (charge > eff_budget) return;
     for (auto it = off_grid_ckpts_.begin(); it != off_grid_ckpts_.end(); ++it) {
@@ -1729,7 +1782,6 @@ class NemoSession final : public ffi::SessionBackend {
       }
     }
     if (!branch_point) SupersedeOffGridLineage(s.pool_tenant, ids, meta);
-    EvictHostCheckpointsFor(charge, eff_budget, /*prefer_evict_off_grid=*/false);
     OffGridCheckpoint ckpt;
     ckpt.tenant = s.pool_tenant;
     if (n >= kKvPageTokens) ckpt.last_full_key = kv_pool_->SequenceBlockKey(s.pool_seq_id, n / kKvPageTokens - 1);
@@ -1741,8 +1793,121 @@ class NemoSession final : public ffi::SessionBackend {
     ckpt.charge = charge;
     model_.ExtractGdpCheckpoint(s.index, ckpt.gdp_bytes.data());
     model_.TransferPartialTail(s.index, page_idx, rem, ckpt.tail_bytes.data(), /*restore=*/false, draft_);
-    off_grid_used_bytes_ += charge;
+    AdmitOffGrid(std::move(ckpt), eff_budget);
+  }
+  void AdmitOffGrid(OffGridCheckpoint ckpt, size_t budget) {
+    EvictHostCheckpointsFor(ckpt.charge, budget, /*prefer_evict_off_grid=*/false);
+    off_grid_used_bytes_ += ckpt.charge;
     off_grid_ckpts_.push_front(std::move(ckpt));
+  }
+  size_t OffGridCharge(size_t n, size_t tail_bytes) const noexcept {
+    return size_t(kNemoGdpCheckpointBytes) + tail_bytes + n * sizeof(int) + sizeof(OffGridCheckpoint);
+  }
+  PageKey OffGridKey(const StateTenant& tenant, const BlockDigest& parent, std::span<const int> ids,
+                     std::span<const ImageSpanDesc> imgs) const {
+    const size_t start = ids.size() / kKvPageTokens * kKvPageTokens;
+    const BlockDigest img_d = ComputeBlockImageDigest(imgs, start, ids.size() - start);
+    return PageKey{tenant, ComputePrefixBlockHash(tenant, parent, ids.subspan(start), img_d), img_d};
+  }
+  // Writes the sequence's full pages, their block checkpoints and its off-grid checkpoints through to the
+  // state dir, in block order, so a dropped write past the caps only shortens the chain a restart can reuse.
+  void PersistSequence(Slot& s, std::span<const int> ids) {
+    const auto pages = PageSpan(s.pool_seq_id);
+    const size_t blocks = std::min(ids.size() / kKvPageTokens, pages.size());
+    const PoolClock clk = NowClock();
+    std::vector<BlockDigest> chain;
+    chain.reserve(blocks);
+    BlockDigest parent{};
+    for (size_t b = 0; b < blocks; ++b) {
+      const size_t start = b * kKvPageTokens;
+      const BlockDigest img_d = ComputeBlockImageDigest(s.pool_images, start, kKvPageTokens);
+      parent = ComputePrefixBlockHash(s.pool_tenant, parent, ids.subspan(start, kKvPageTokens), img_d);
+      chain.push_back(parent);
+      const PageKey key{s.pool_tenant, parent, img_d};
+      if (!spill_store_->HasPersisted(SpillKind::Page, key)) {
+        auto ticket = ReservePersist(kNemoPagePayloadBytes, clk);
+        if (!ticket) return;
+        std::vector<uint8_t> buf(kNemoPagePayloadBytes);
+        model_.ExtractKvPage(pages[b], buf.data());
+        if (!spill_store_->EnqueuePersist(SpillKind::Page, key, std::move(buf), *ticket, clk.day_id)) Unreserve(*ticket);
+      }
+      const auto meta = kv_pool_->GetGdpCheckpoint(s.pool_seq_id, b);
+      if (!meta.has_value()) continue;
+      const auto git = gdp_store_.find(meta->checkpoint_id);
+      if (git == gdp_store_.end() || spill_store_->HasPersisted(SpillKind::Gdp, key)) continue;
+      auto ticket = ReservePersist(git->second.size(), clk);
+      if (!ticket) return;
+      if (!spill_store_->EnqueuePersist(SpillKind::Gdp, key, git->second, *ticket, clk.day_id)) Unreserve(*ticket);
+    }
+    for (auto& c : off_grid_ckpts_) {
+      const size_t n = c.ids.size();
+      const size_t k = n / kKvPageTokens;
+      if (c.persisted || c.tenant != s.pool_tenant || k > blocks || !PrefixMatches(c.ids, ids) ||
+          !CachedImagesMatch(c.images, s.images, n)) {
+        continue;
+      }
+      const PageKey parent_key{c.tenant, k ? chain[k - 1] : BlockDigest{}, BlockDigest{}};
+      const PageKey key = OffGridKey(c.tenant, parent_key.prefix_block_hash, c.ids, s.pool_images);
+      const uint32_t rem = uint32_t(n % kKvPageTokens);
+      if (spill_store_->HasOffGrid(parent_key, key, rem)) {
+        c.persisted = true;
+        continue;
+      }
+      auto ticket = ReservePersist(c.gdp_bytes.size() + c.tail_bytes.size(), clk);
+      if (!ticket) return;
+      std::vector<uint8_t> payload(c.gdp_bytes);
+      payload.insert(payload.end(), c.tail_bytes.begin(), c.tail_bytes.end());
+      if (!spill_store_->EnqueueOffGrid(parent_key, key, rem, std::move(payload), *ticket, clk.day_id)) Unreserve(*ticket);
+      c.persisted = true;
+    }
+  }
+  std::optional<SpillTicket> ReservePersist(size_t bytes, const PoolClock& clk) {
+    SpillTicket ticket{};
+    if (kv_pool_->TryReserveAuxiliarySpill(bytes, clk, ticket) != SpillDecision::Enqueue) return std::nullopt;
+    return ticket;
+  }
+  void Unreserve(SpillTicket& ticket) { kv_pool_->CompleteAuxiliarySpill(ticket, false); }
+  // Loads the longest persisted off-grid checkpoint whose full blocks are resident and which beats the RAM match.
+  void ReloadPersistedOffGrid(const StateTenant& tenant, std::span<const int> ids, const std::vector<ImageInput>& imgs,
+                              const std::vector<ImageSpanDesc>& img_spans) {
+    auto ram_off = off_grid_ckpts_.end();
+    uint64_t ram_cid = 0;
+    const size_t ram = FindPagedMatch(tenant, ids, imgs, img_spans, ram_off, ram_cid);
+    const PrefixPlan plan = kv_pool_->PlanPrefix(tenant, ids, img_spans);
+    for (size_t k = plan.matched_nodes.size() + 1; k-- > 0;) {
+      if ((k + 1) * kKvPageTokens <= ram + 1) return;
+      const PageKey parent{tenant, k ? plan.matched_hashes[k - 1] : BlockDigest{}, BlockDigest{}};
+      auto lens = spill_store_->OffGridLengths(parent);
+      std::sort(lens.rbegin(), lens.rend());
+      lens.erase(std::unique(lens.begin(), lens.end()), lens.end());
+      for (const uint32_t rem : lens) {
+        const size_t n = k * kKvPageTokens + rem;
+        if (rem == 0 || n > ids.size() || n <= ram || size_t(ClampCachedTokens(int(n), imgs)) != n) continue;
+        const size_t tail = PartialTailBytes(int(k), int(rem));
+        std::vector<uint8_t> payload;
+        const auto prefix = ids.first(n);
+        if (!spill_store_->TryReloadOffGrid(parent, OffGridKey(tenant, parent.prefix_block_hash, prefix, img_spans), rem,
+                                            size_t(kNemoGdpCheckpointBytes) + tail, payload)) {
+          continue;
+        }
+        OffGridCheckpoint ckpt;
+        ckpt.tenant = tenant;
+        ckpt.ids.assign(prefix.begin(), prefix.end());
+        ckpt.images = ExtractCachedImageMeta(imgs, n);
+        ckpt.tail_bytes.assign(payload.begin() + std::ptrdiff_t(kNemoGdpCheckpointBytes), payload.end());
+        payload.resize(kNemoGdpCheckpointBytes);
+        ckpt.gdp_bytes = std::move(payload);
+        ckpt.charge = OffGridCharge(n, tail);
+        ckpt.persisted = true;
+        if (k) {
+          const auto image = ComputeBlockImageDigest(img_spans, (k - 1) * kKvPageTokens, kKvPageTokens);
+          ckpt.last_full_key = PageKey{tenant, parent.prefix_block_hash, image};
+        }
+        const size_t budget = std::max<size_t>(cache_budget_bytes_, resume_ ? 2 * ckpt.charge : 0);
+        AdmitOffGrid(std::move(ckpt), budget);
+        return;
+      }
+    }
   }
   bool AllTailPagesPrivate(uint64_t seq_id, size_t prompt_len) const {
     const auto view = kv_pool_->GetPageTableView(seq_id);
@@ -1760,7 +1925,7 @@ class NemoSession final : public ffi::SessionBackend {
           // Fast decode and prefill round differently. Only the replayed state can back a grid hit.
           const size_t end = s.cache.ids.size();
           const size_t grid = end - end % kKvPageTokens;
-          const bool split = spill_store_ && model_.NeedsRebase() && grid > prompt && grid < end;
+          const bool split = spill_store_ && !persist_sequences_ && model_.NeedsRebase() && grid > prompt && grid < end;
           const auto ids = std::span<const int>(s.cache.ids);
           model_.FinishTail(ids.first(split ? grid : end).subspan(prompt), int(prompt), draft_);
           kv_pool_->CanonicalizeCompletedBlocks(s.pool_seq_id, end / kKvPageTokens);
@@ -1774,6 +1939,12 @@ class NemoSession final : public ffi::SessionBackend {
           model_.BindSlotPages(s.index, PageSpan(s.pool_seq_id));
         }
         CapturePagedCheckpoint(s, s.cache.ids, s.images, /*refresh=*/true);
+      }
+      if (persist_sequences_ && s.request.cache_control == "auto") {
+        const bool live = s.cache.live && !s.cache.ids.empty();
+        const std::span<const int> prompt_ids(s.request.ids);
+        PersistSequence(s, live ? std::span<const int>(s.cache.ids)
+                                : prompt_ids.first(std::min(prompt, size_t(std::max(0, s.cursor)))));
       }
       kv_pool_->ReleaseSequence(s.pool_seq_id, keep_in_cache);
       ReclaimEvictedGdpCheckpoints();
@@ -1790,7 +1961,7 @@ class NemoSession final : public ffi::SessionBackend {
   Model& model_;
   PrefixCache cache_;
   int capacity_;
-  bool draft_, poisoned_ = false, paged_ = false;
+  bool draft_, poisoned_ = false, paged_ = false, persist_sequences_ = false;
   size_t cache_budget_bytes_ = 0;
   bool resume_ = false;
   ConstraintFactory constraints_;
@@ -1873,46 +2044,47 @@ template<class Network> class NemoEngine final : public ffi::EngineBackend {
     paged_opts.state_disk_write_gib_per_day = cfg.state_disk_write_gib_per_day;
     paged_opts.state_disk_write_delay_ms = cfg.state_disk_write_delay_ms;
 #ifdef __HIPCC__
-    const auto need = AdditionalReservation(context_,cfg.slots,cfg.slot_resume && network_.NeedsRebase(),0);
-    size_t available=0, total=0;
-    HIP_OK(hipMemGetInfo(&available,&total));
-    const uint64_t host_avail = AvailableHostMemory().value_or(0);
-    if (!FitsSession(need,cfg.cache_mib,host_avail,available,reserve_mib_))
-      throw ffi::Failure(CRUCIBLE_E_REFUSED,"NemoChonk needs more free memory for these slots and cache");
-    if (paged_opts.kv_pool_pages == 0 && paged_opts.kv_pages_per_segment == 0) {
-      const uint64_t min_pages = KvPagePool::PagesForTokens(size_t(cap));
-      const uint32_t min_ctx_segs = std::clamp<uint32_t>(
-          uint32_t((min_pages + kKvDefaultPagesPerSegment - 1) / kKvDefaultPagesPerSegment),
-          1u, kKvMaxSegments);
-      const uint64_t reserve_bytes = uint64_t(std::max(0, reserve_mib_)) << 20;
-      const uint64_t cache_bytes = uint64_t(std::max(0, cfg.cache_mib)) << 20;
-      const uint64_t fixed_extra = need + cache_bytes + reserve_bytes;
-      const uint64_t uma_avail = std::min<uint64_t>(host_avail, available);
-      const uint64_t kv_avail = uma_avail > fixed_extra ? (uma_avail - fixed_extra) : 0;
-      const uint64_t raw_pages = kv_avail / kNemoPageBudgetBytes;
-      const uint64_t max_uma_pages = raw_pages > uint64_t(cfg.slots) ? (raw_pages - uint64_t(cfg.slots)) : 0;
-      const uint64_t max_uma_segs = max_uma_pages / kKvDefaultPagesPerSegment;
-      if (max_uma_pages < min_pages || max_uma_segs < uint64_t(min_ctx_segs)) {
-        throw ffi::Failure(CRUCIBLE_E_REFUSED,"NemoChonk unified KV pool needs more free UMA memory for this context");
+      const auto need = AdditionalReservation(context_,cfg.slots,cfg.slot_resume && network_.NeedsRebase(),0);
+      size_t available=0, total=0;
+      HIP_OK(hipMemGetInfo(&available,&total));
+      const uint64_t host_avail = AvailableHostMemory().value_or(0);
+      if (!FitsSession(need,cfg.cache_mib,host_avail,available,reserve_mib_))
+        throw ffi::Failure(CRUCIBLE_E_REFUSED,"NemoChonk needs more free memory for these slots and cache");
+      if (paged_opts.kv_pool_pages == 0 && paged_opts.kv_pages_per_segment == 0) {
+        const uint64_t min_pages = KvPagePool::PagesForTokens(size_t(cap));
+        const uint32_t min_ctx_segs = std::clamp<uint32_t>(
+            uint32_t((min_pages + kKvDefaultPagesPerSegment - 1) / kKvDefaultPagesPerSegment),
+            1u, kKvMaxSegments);
+        const uint64_t reserve_bytes = uint64_t(std::max(0, reserve_mib_)) << 20;
+        const uint64_t cache_bytes = uint64_t(std::max(0, cfg.cache_mib)) << 20;
+        const uint64_t fixed_extra = need + cache_bytes + reserve_bytes;
+        const uint64_t uma_avail = std::min<uint64_t>(host_avail, available);
+        const uint64_t kv_avail = uma_avail > fixed_extra ? (uma_avail - fixed_extra) : 0;
+        const uint64_t raw_pages = kv_avail / kNemoPageBudgetBytes;
+        const uint64_t max_uma_pages = raw_pages > uint64_t(cfg.slots) ? (raw_pages - uint64_t(cfg.slots)) : 0;
+        const uint64_t max_uma_segs = max_uma_pages / kKvDefaultPagesPerSegment;
+        if (max_uma_pages < min_pages || max_uma_segs < uint64_t(min_ctx_segs)) {
+          throw ffi::Failure(CRUCIBLE_E_REFUSED,"NemoChonk unified KV pool needs more free UMA memory for this context");
+        }
+        // Phase 2C: Chunked dynamic GPU segments (1024 pages = 402.25 MiB each).
+        // An explicit floor can exceed the non-fit target, but never the UMA limit.
+        // M2: Always round up target_pages to full segments and guarantee max_segs >= min_ctx_segs.
+        const uint64_t target_pages = cfg.fit
+            ? std::min<uint64_t>(max_uma_pages, uint64_t(kKvMaxSegments) * kKvDefaultPagesPerSegment)
+            : std::min<uint64_t>(std::max<uint64_t>(min_pages * uint64_t(std::max(cfg.slots, 2)),
+                                                    min_pages + cache_bytes / kNemoPagePayloadBytes),
+                                 max_uma_pages);
+        const uint32_t target_segs = uint32_t((target_pages + kKvDefaultPagesPerSegment - 1) / kKvDefaultPagesPerSegment);
+        const uint32_t max_segs = std::clamp<uint32_t>(
+            std::min<uint32_t>(std::max(target_segs, cfg.kv_min_segments),
+                               uint32_t(std::min<uint64_t>(max_uma_segs, kKvMaxSegments))),
+            min_ctx_segs, kKvMaxSegments);
+        paged_opts.kv_pages_per_segment = kKvDefaultPagesPerSegment;
+        paged_opts.kv_max_segments = max_segs;
+        // A fixed pool never waits on host headroom, so it cannot pause a request that fits its context.
+        paged_opts.kv_min_segments = cfg.fit ? std::min(cfg.kv_min_segments ? cfg.kv_min_segments : 2u, max_segs) : max_segs;
       }
-      // Phase 2C: Chunked dynamic GPU segments (1024 pages = 402.25 MiB each).
-      // An explicit floor can exceed the non-fit target, but never the UMA limit.
-      // M2: Always round up target_pages to full segments and guarantee max_segs >= min_ctx_segs.
-      const uint64_t target_pages = cfg.fit
-          ? std::min<uint64_t>(max_uma_pages, uint64_t(kKvMaxSegments) * kKvDefaultPagesPerSegment)
-          : std::min<uint64_t>(std::max<uint64_t>(min_pages * uint64_t(std::max(cfg.slots, 2)),
-                                                  min_pages + cache_bytes / kNemoPagePayloadBytes),
-                               max_uma_pages);
-      const uint32_t target_segs = uint32_t((target_pages + kKvDefaultPagesPerSegment - 1) / kKvDefaultPagesPerSegment);
-      const uint32_t max_segs = std::clamp<uint32_t>(
-          std::min<uint32_t>(std::max(target_segs, cfg.kv_min_segments),
-                             uint32_t(std::min<uint64_t>(max_uma_segs, kKvMaxSegments))),
-          min_ctx_segs, kKvMaxSegments);
-      paged_opts.kv_pages_per_segment = kKvDefaultPagesPerSegment;
-      paged_opts.kv_max_segments = max_segs;
-      paged_opts.kv_min_segments = std::min(cfg.kv_min_segments ? cfg.kv_min_segments : 2u, max_segs);
-    }
-#endif
+  #endif
     auto session = std::make_unique<NemoSession>(
         network_,cap,draft_,cfg.cache_mib,cfg.slot_resume,cfg.slots,
         ServeConstraintFactory(constraints_,kThinkEnd,kThinkStart), std::move(paged_opts));

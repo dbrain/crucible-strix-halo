@@ -138,6 +138,16 @@ inline constexpr bool dsa_use_windowed_panel_scores(bool panel, bool draft, bool
          batch_queries >= dsa_detail::kPanelMinQueries;
 }
 
+// Prompt passes expand up to kDsaGatherLimit keys to BF16 (1 KiB each),
+// wide verify passes up to kDsaPanelLimit. Index panels follow: 12 KiB per
+// 16 keys or per four queries of a score batch.
+inline constexpr int kDsaPanelLimit = dsa_detail::kPanelLimit, kDsaGatherLimit = 262144, kDsaPanelQueries = 256;
+inline constexpr size_t kIndexPanelBytes = 8 * 6 * 16 * 16;
+inline constexpr size_t dsa_panel_bytes(int context) {
+  const int expanded = context < kDsaPanelLimit ? kDsaPanelLimit : context < kDsaGatherLimit ? context : kDsaGatherLimit;
+  return size_t(expanded) * 1024 + (size_t(context + 15) / 16 + kDsaPanelQueries / 4) * kIndexPanelBytes;
+}
+
 #if defined(__HIPCC__) || defined(__HIP__)
 namespace dsa_detail {
 
@@ -260,6 +270,63 @@ __device__ __forceinline__ int64_t index_peer(int64_t x) {
   return __builtin_bit_cast(int64_t, peer);
 }
 
+__device__ __forceinline__ void index_query(const DsaIndexQuery& q, int lane, I32x4 (&qh)[4][4]) {
+#pragma unroll
+  for (int h = 0; h < 4; ++h) {
+    DsaU32x4 raw;
+    __builtin_memcpy(&raw, q.q[h] + lane * 16, 16);
+#pragma unroll
+    for (int i = 0; i < 4; ++i) qh[h][i] = index_group(raw[i]);
+  }
+}
+
+__device__ __forceinline__ float index_score(const DsaIndexQuery& q, const I32x4 (&qh)[4][4], DsaU32x4 raw,
+                                             unsigned bits) {
+  // Keep even the smallest product through cancellation in a lane or across lanes.
+  int64_t dot[4] = {};
+#pragma unroll
+  for (int i = 0; i < 4; ++i) {
+    const I32x4 key = index_group(raw[i]);
+#pragma unroll
+    for (int h = 0; h < 4; ++h) {
+#pragma unroll
+      for (int d = 0; d < 4; ++d) {
+        // Force a signed multiply-add. Clang otherwise emits unsigned MADs and sign corrections.
+        asm("v_mad_i64_i32 %0, null, %1, %2, %0" : "+v"(dot[h]) : "v"(key[d]), "v"(qh[h][i][d]));
+      }
+    }
+  }
+  float score = 0;
+#pragma unroll
+  for (int h = 0; h < 4; ++h) {
+    dot[h] += index_peer<4>(dot[h]);
+    dot[h] += index_peer<2>(dot[h]);
+    dot[h] += index_peer<1>(dot[h]);
+    // ReLU precedes the signed gate.
+    score += fmaxf(0.0f, index_dot(dot[h])) * q.weight[h];
+  }
+  return score * __builtin_bit_cast(float, bits);
+}
+
+// The draft index is shifted by one position: slot s reads slot s+1, and the
+// last slot reads the first key of the next page.
+template <int CacheHint, bool DraftShift>
+__device__ __forceinline__ void index_load(int slot, int lane, bool shifted, __amdgpu_buffer_rsrc_t resource,
+                                           __amdgpu_buffer_rsrc_t next, DsaU32x4& raw, unsigned& bits) {
+  if (DraftShift && shifted) {
+    if (slot < 63) {
+      raw = __builtin_amdgcn_raw_buffer_load_b128(resource, (slot + 1) * 128 + lane * 16, 0, CacheHint);
+      bits = __builtin_amdgcn_raw_buffer_load_b32(resource, 8192 + (slot + 1) * 4, 0, CacheHint);
+    } else {
+      raw = __builtin_amdgcn_raw_buffer_load_b128(next, lane * 16, 0, CacheHint);
+      bits = __builtin_amdgcn_raw_buffer_load_b32(next, 8192, 0, CacheHint);
+    }
+  } else {
+    raw = __builtin_amdgcn_raw_buffer_load_b128(resource, slot * 128 + lane * 16, 0, CacheHint);
+    bits = __builtin_amdgcn_raw_buffer_load_b32(resource, 8192 + slot * 4, 0, CacheHint);
+  }
+}
+
 // Four groups of eight lanes per wave. Each lane owns 16 columns for all four heads.
 // Scan a page per block. Reuse the decoded Q over four independent groups of keys.
 template <int CacheHint, class Batch=DsaBatch, bool DraftShift=false>
@@ -292,13 +359,7 @@ __global__ void __launch_bounds__(128) index_scores(const DsaIndexQuery* __restr
   const auto resource1 = __builtin_amdgcn_make_buffer_rsrc(
       const_cast<DsaIndexPage*>(pg1), short(0), sizeof(DsaIndexPage), 0x31004000);
   I32x4 qh[4][4];
-#pragma unroll
-  for (int h = 0; h < 4; ++h) {
-    DsaU32x4 raw;
-    __builtin_memcpy(&raw, q.q[h] + lane * 16, 16);
-#pragma unroll
-    for (int i = 0; i < 4; ++i) qh[h][i] = index_group(raw[i]);
-  }
+  index_query(q, lane, qh);
 #pragma unroll 1
   for (int step = 0; step < 64; step += 16) {
     const int slot = step + (threadIdx.x >> 3), p = blockIdx.x * 64 + slot;
@@ -306,49 +367,49 @@ __global__ void __launch_bounds__(128) index_scores(const DsaIndexQuery* __restr
     if (p < visible) {
       DsaU32x4 raw;
       unsigned bits;
-      if constexpr (DraftShift) {
-        if (shifted) {
-          if (slot < 63) {
-            raw = __builtin_amdgcn_raw_buffer_load_b128(resource, (slot + 1) * 128 + lane * 16, 0, CacheHint);
-            bits = __builtin_amdgcn_raw_buffer_load_b32(resource, 8192 + (slot + 1) * 4, 0, CacheHint);
-          } else {
-            raw = __builtin_amdgcn_raw_buffer_load_b128(resource1, lane * 16, 0, CacheHint);
-            bits = __builtin_amdgcn_raw_buffer_load_b32(resource1, 8192, 0, CacheHint);
-          }
-        } else {
-          raw = __builtin_amdgcn_raw_buffer_load_b128(resource, slot * 128 + lane * 16, 0, CacheHint);
-          bits = __builtin_amdgcn_raw_buffer_load_b32(resource, 8192 + slot * 4, 0, CacheHint);
-        }
-      } else {
-        raw = __builtin_amdgcn_raw_buffer_load_b128(resource, slot * 128 + lane * 16, 0, CacheHint);
-        bits = __builtin_amdgcn_raw_buffer_load_b32(resource, 8192 + slot * 4, 0, CacheHint);
-      }
-      // Keep even the smallest product through cancellation in a lane or across lanes.
-      int64_t dot[4] = {};
-#pragma unroll
-      for (int i = 0; i < 4; ++i) {
-        const I32x4 key = index_group(raw[i]);
-#pragma unroll
-        for (int h = 0; h < 4; ++h) {
-#pragma unroll
-          for (int d = 0; d < 4; ++d) {
-            // Force a signed multiply-add. Clang otherwise emits unsigned MADs and sign corrections.
-            asm("v_mad_i64_i32 %0, null, %1, %2, %0" : "+v"(dot[h]) : "v"(key[d]), "v"(qh[h][i][d]));
-          }
-        }
-      }
-      score = 0;
-#pragma unroll
-      for (int h = 0; h < 4; ++h) {
-        dot[h] += index_peer<4>(dot[h]);
-        dot[h] += index_peer<2>(dot[h]);
-        dot[h] += index_peer<1>(dot[h]);
-        // ReLU precedes the signed gate.
-        score += fmaxf(0.0f, index_dot(dot[h])) * q.weight[h];
-      }
-      score *= __builtin_bit_cast(float, bits);
+      index_load<CacheHint, DraftShift>(slot, lane, shifted, resource, resource1, raw, bits);
+      score = index_score(q, qh, raw, bits);
     }
     if (!lane && p < batch.context) scores[size_t(r) * batch.context + p] = score;
+  }
+}
+
+// A few decode rows: load the page once and score every query against it.
+template <int CacheHint, bool DraftShift>
+__global__ void __launch_bounds__(128) index_scores_rows(const DsaIndexQuery* __restrict__ query,
+                                                         const DsaIndexPage* __restrict__ pages,
+                                                         float* __restrict__ scores, DsaBatch batch) {
+  const int lane = threadIdx.x & 7;
+  const int32_t* pt = batch.page_ids;
+  const bool shifted = DraftShift && (pt != nullptr);
+  const int phys0 = pt ? __builtin_amdgcn_readfirstlane(pt[blockIdx.x]) : int(blockIdx.x);
+  const bool has_next = shifted && (blockIdx.x * 64 + 63 < unsigned(batch.visible(batch.queries - 1)));
+  const int phys1 = has_next ? __builtin_amdgcn_readfirstlane(pt[blockIdx.x + 1]) : phys0;
+  const DsaIndexPage* pg0 = pt ? resolve_seg_page_const(pages, batch.idx_segs, phys0) : (pages + size_t(phys0));
+  const DsaIndexPage* pg1 = pt ? resolve_seg_page_const(pages, batch.idx_segs, phys1) : (pages + size_t(phys1));
+  const auto resource = __builtin_amdgcn_make_buffer_rsrc(
+      const_cast<DsaIndexPage*>(pg0), short(0), sizeof(DsaIndexPage), 0x31004000);
+  const auto resource1 = __builtin_amdgcn_make_buffer_rsrc(
+      const_cast<DsaIndexPage*>(pg1), short(0), sizeof(DsaIndexPage), 0x31004000);
+  DsaU32x4 raw[4];
+  unsigned bits[4];
+#pragma unroll
+  for (int s = 0; s < 4; ++s) {
+    const int slot = s * 16 + (threadIdx.x >> 3);
+    if (blockIdx.x * 64 + slot < batch.visible(batch.queries - 1))
+      index_load<CacheHint, DraftShift>(slot, lane, shifted, resource, resource1, raw[s], bits[s]);
+  }
+#pragma unroll 1
+  for (int r = 0; r < batch.queries; ++r) {
+    const int visible = batch.visible(r);
+    I32x4 qh[4][4];
+    index_query(query[r], lane, qh);
+#pragma unroll
+    for (int s = 0; s < 4; ++s) {
+      const int p = blockIdx.x * 64 + s * 16 + (threadIdx.x >> 3);
+      const float score = p < visible ? index_score(query[r], qh, raw[s], bits[s]) : -inf;
+      if (!lane && p < batch.context) scores[size_t(r) * batch.context + p] = score;
+    }
   }
 }
 
@@ -375,16 +436,9 @@ __device__ __forceinline__ unsigned exclusive(unsigned x, unsigned* tails, unsig
 
 // Find the cutoff by four high-to-low radix passes. Scatter winners in cache
 // order. At the cutoff, consume only the first 'need' equal positions.
-template <class Batch=DsaBatch>
-__global__ void __launch_bounds__(256) select_ids(const float* __restrict__ scores,
-                                                  int* __restrict__ ids, Batch batch, int k) {
+__device__ __forceinline__ void radix_select(const float* __restrict__ scores, int* __restrict__ ids, int n, int k) {
   __shared__ unsigned bins[256], tails[8], cutoff, ties;
-  const int tid = threadIdx.x, r = blockIdx.x, n = batch.visible(r);
-  ids += r * k;
-  for (int i = tid; i < k; i += 256) ids[i] = -1;
-  __syncthreads();
-  if (!n) return;
-  scores += size_t(r) * batch.context;
+  const int tid = threadIdx.x;
   unsigned pivot = 0, mask = 0, need = n > k ? unsigned(k) : 0;
   for (int shift = 24; shift >= 0 && need; shift -= 8) {
     bins[tid] = 0;
@@ -427,6 +481,255 @@ __global__ void __launch_bounds__(256) select_ids(const float* __restrict__ scor
     equal += total >> 16;
     if (greater + (equal < need ? equal : need) == unsigned(k)) break;
   }
+}
+
+template <class Batch=DsaBatch>
+__global__ void __launch_bounds__(256) select_ids(const float* __restrict__ scores,
+                                                  int* __restrict__ ids, Batch batch, int k) {
+  const int tid = threadIdx.x, r = blockIdx.x, n = batch.visible(r);
+  ids += r * k;
+  for (int i = tid; i < k; i += 256) ids[i] = -1;
+  __syncthreads();
+  if (n) radix_select(scores + size_t(r) * batch.context, ids, n, k);
+}
+
+__device__ __forceinline__ int lower_bound(const int* a, int n, int x) {
+  int lo = 0;
+  while (n) {
+    const int half = n / 2;
+    if (a[lo + half] < x) lo += half + 1, n -= half + 1;
+    else n = half;
+  }
+  return lo;
+}
+
+// The same selection in two reads of a long score row: an 11-bit histogram,
+// then one ordered pass that keeps the positions above the cutoff bin and
+// the keys inside it. The cutoff bin resolves in LDS. Rows whose cutoff bin
+// overflows LDS, or with fewer than k finite scores, take radix_select.
+constexpr int kWideBins = 2048, kWideCandidates = 4096;
+
+__device__ __forceinline__ unsigned wide_bin(unsigned key) { return kWideBins - 1 - (key >> 21); }
+
+struct WideCut {
+  unsigned bin, above, candidates;
+  bool ok;
+};
+
+// Each lane owns eight adjacent bins. bins[] is ordered from the highest key down.
+__device__ __forceinline__ WideCut wide_cut(const unsigned (&local)[kWideBins / 256], unsigned* tails, int k,
+                                            unsigned capacity) {
+  __shared__ WideCut cut;
+  unsigned sum = 0;
+#pragma unroll
+  for (int j = 0; j < kWideBins / 256; ++j) sum += local[j];
+  unsigned total;
+  unsigned prior = exclusive(sum, tails, total);
+  if (!threadIdx.x) cut.ok = false;
+  __syncthreads();
+#pragma unroll
+  for (int j = 0; j < kWideBins / 256; ++j) {
+    if (prior < unsigned(k) && prior + local[j] >= unsigned(k))
+      cut = {threadIdx.x * (kWideBins / 256) + j, prior, local[j], local[j] <= capacity};
+    prior += local[j];
+  }
+  __syncthreads();
+  const WideCut result = cut;
+  __syncthreads();
+  return result;
+}
+
+// Resolve the low 21 bits among the candidates, then keep the first 'need'
+// equal keys in cache order. Merge them with the positions above the bin.
+__device__ __forceinline__ void wide_finish(unsigned* bins, unsigned* tails, const unsigned* keys, int* positions,
+                                            const int* above, WideCut cut, int* ids, int k) {
+  __shared__ unsigned cutoff, ties;
+  const int tid = threadIdx.x;
+  unsigned pivot = (kWideBins - 1 - cut.bin) << 21, mask = 0xffe00000u, need = unsigned(k) - cut.above;
+  for (int shift = 13; shift >= 0; shift = shift > 5 ? shift - 8 : shift - 5) {
+    bins[tid] = 0;
+    __syncthreads();
+    for (unsigned i = tid; i < cut.candidates; i += 256)
+      if ((keys[i] & mask) == pivot) atomicAdd(&bins[255 - ((keys[i] >> shift) & 255)], 1u);
+    __syncthreads();
+    const unsigned count = bins[tid];
+    unsigned all;
+    const unsigned before = exclusive(count, tails, all);
+    if (before < need && before + count >= need) {
+      cutoff = pivot | (unsigned(255 - tid) << shift);
+      ties = need - before;
+    }
+    __syncthreads();
+    pivot = cutoff;
+    need = ties;
+    mask |= 255u << shift;
+    if (!shift) break;
+  }
+  // Compact the winners in place. A winner never moves to a later slot.
+  unsigned above_pivot = 0, equal = 0;
+  for (unsigned base = 0; base < cut.candidates; base += 256) {
+    const unsigned i = base + tid;
+    const unsigned key = i < cut.candidates ? keys[i] : 0;
+    unsigned tile;
+    const unsigned at = exclusive(unsigned(key > pivot) | (unsigned(key && key == pivot) << 16), tails, tile);
+    const unsigned eq = equal + (at >> 16);
+    const bool win = key > pivot || (key && key == pivot && eq < need);
+    const unsigned slot = above_pivot + (at & 65535u) + (eq < need ? eq : need);
+    const int p = i < cut.candidates ? positions[i] : 0;
+    __syncthreads();
+    if (win) positions[slot] = p;
+    above_pivot += tile & 65535u;
+    equal += tile >> 16;
+    __syncthreads();
+  }
+  const int winners = k - int(cut.above);
+  for (int i = tid; i < int(cut.above); i += 256) ids[i + lower_bound(positions, winners, above[i])] = above[i];
+  for (int i = tid; i < winners; i += 256) ids[i + lower_bound(above, cut.above, positions[i])] = positions[i];
+}
+
+// Ordered compaction of [begin, end) into the positions above the cutoff bin
+// and the candidate keys inside it.
+__device__ __forceinline__ void wide_compact(const float* __restrict__ scores, int begin, int end, unsigned bin,
+                                             unsigned* tails, int* above, unsigned* keys, int* positions) {
+  unsigned g = 0, c = 0;
+  for (int base = begin; base < end; base += 256) {
+    const int p = base + threadIdx.x;
+    const unsigned key = p < end ? score_key(scores[p]) : 0;
+    const unsigned top = kWideBins - 1 - bin;
+    const bool is_above = key && (key >> 21) > top, is_cand = key && (key >> 21) == top;
+    unsigned tile;
+    const unsigned at = exclusive(unsigned(is_above) | (unsigned(is_cand) << 16), tails, tile);
+    if (is_above) above[g + (at & 65535u)] = p;
+    if (is_cand) {
+      keys[c + (at >> 16)] = key;
+      positions[c + (at >> 16)] = p;
+    }
+    g += tile & 65535u;
+    c += tile >> 16;
+  }
+}
+
+__global__ void __launch_bounds__(256) select_wide(const float* __restrict__ scores, int* __restrict__ ids,
+                                                   DsaBatch batch, int k) {
+  __shared__ unsigned bins[kWideBins], tails[8], keys[kWideCandidates];
+  __shared__ int above[kDsaTopK], positions[kWideCandidates];
+  const int tid = threadIdx.x, r = blockIdx.x, n = batch.visible(r);
+  ids += r * k;
+  for (int i = tid; i < k; i += 256) ids[i] = -1;
+  for (int i = tid; i < kWideBins; i += 256) bins[i] = 0;
+  __syncthreads();
+  if (!n) return;
+  scores += size_t(r) * batch.context;
+  if (n <= k || k > kDsaTopK) return radix_select(scores, ids, n, k);
+  for (int i = tid; i < n; i += 256) {
+    const unsigned key = score_key(scores[i]);
+    if (key) atomicAdd(&bins[wide_bin(key)], 1u);
+  }
+  __syncthreads();
+  unsigned local[kWideBins / 256];
+#pragma unroll
+  for (int j = 0; j < kWideBins / 256; ++j) local[j] = bins[tid * (kWideBins / 256) + j];
+  const WideCut cut = wide_cut(local, tails, k, kWideCandidates);
+  if (!cut.ok) return radix_select(scores, ids, n, k);
+  // The cutoff exists, so every finite score lies in [0, n).
+  wide_compact(scores, 0, n, cut.bin, tails, above, keys, positions);
+  __syncthreads();
+  wide_finish(bins, tails, keys, positions, above, cut, ids, k);
+}
+
+// A few long rows: split each row into kSplitParts segments, so the two reads
+// spread over every CU. The plan, segment offsets and candidates live in
+// global workspace, which also holds a crowded cutoff bin. The result equals
+// select_wide.
+constexpr int kSplitParts = 32, kSplitCandidates = 65536;
+struct SplitSelect {
+  unsigned hist[kSplitParts][kWideBins];
+  unsigned above_at[kSplitParts], candidate_at[kSplitParts];
+  WideCut cut;
+  int above[kDsaTopK], positions[kSplitCandidates];
+  unsigned keys[kSplitCandidates];
+};
+
+__device__ __forceinline__ int split_begin(int n, int part) {
+  const int span = (n + kSplitParts * 256 - 1) / (kSplitParts * 256) * 256;
+  return min(n, part * span);
+}
+
+__global__ void __launch_bounds__(256) split_histogram(const float* __restrict__ scores, SplitSelect* plan,
+                                                       DsaBatch batch) {
+  __shared__ unsigned bins[kWideBins];
+  const int part = blockIdx.x, r = blockIdx.y, n = batch.visible(r);
+  for (int i = threadIdx.x; i < kWideBins; i += 256) bins[i] = 0;
+  __syncthreads();
+  scores += size_t(r) * batch.context;
+  for (int i = split_begin(n, part) + threadIdx.x; i < split_begin(n, part + 1); i += 256) {
+    const unsigned key = score_key(scores[i]);
+    if (key) atomicAdd(&bins[wide_bin(key)], 1u);
+  }
+  __syncthreads();
+  for (int i = threadIdx.x; i < kWideBins; i += 256) plan[r].hist[part][i] = bins[i];
+}
+
+__global__ void __launch_bounds__(256) split_plan(SplitSelect* plan, DsaBatch batch, int k) {
+  __shared__ unsigned tails[8];
+  const int tid = threadIdx.x, r = blockIdx.x, n = batch.visible(r);
+  SplitSelect& s = plan[r];
+  unsigned local[kWideBins / 256] = {};
+  for (int part = 0; part < kSplitParts; ++part)
+#pragma unroll
+    for (int j = 0; j < kWideBins / 256; ++j) local[j] += s.hist[part][tid * (kWideBins / 256) + j];
+  WideCut cut = wide_cut(local, tails, k, kSplitCandidates);
+  cut.ok = cut.ok && n > k && k <= kDsaTopK;
+  const int lane = tid & 31, wave = tid >> 5;
+  for (int part = wave; cut.ok && part < kSplitParts; part += 8) {
+    unsigned above = 0;
+    for (unsigned i = lane; i < cut.bin; i += 32) above += s.hist[part][i];
+#pragma unroll
+    for (int d = 16; d; d >>= 1) above += __shfl_xor(above, d, 32);
+    if (!lane) {
+      s.above_at[part] = above;
+      s.candidate_at[part] = s.hist[part][cut.bin];
+    }
+  }
+  __syncthreads();
+  if (!tid) {
+    unsigned above = 0, candidates = 0;
+    for (int part = 0; cut.ok && part < kSplitParts; ++part) {
+      const unsigned a = s.above_at[part], c = s.candidate_at[part];
+      s.above_at[part] = above;
+      s.candidate_at[part] = candidates;
+      above += a;
+      candidates += c;
+    }
+    s.cut = cut;
+  }
+}
+
+__global__ void __launch_bounds__(256) split_compact(const float* __restrict__ scores, SplitSelect* plan,
+                                                     DsaBatch batch) {
+  __shared__ unsigned tails[8];
+  const int part = blockIdx.x, r = blockIdx.y, n = batch.visible(r);
+  SplitSelect& s = plan[r];
+  if (!s.cut.ok) return;
+  wide_compact(scores + size_t(r) * batch.context, split_begin(n, part), split_begin(n, part + 1), s.cut.bin, tails,
+               s.above + s.above_at[part], s.keys + s.candidate_at[part], s.positions + s.candidate_at[part]);
+}
+
+__global__ void __launch_bounds__(256) split_finish(const float* __restrict__ scores, int* __restrict__ ids,
+                                                    SplitSelect* plan, DsaBatch batch, int k) {
+  __shared__ unsigned bins[256], tails[8];
+  __shared__ int above[kDsaTopK];
+  const int tid = threadIdx.x, r = blockIdx.x, n = batch.visible(r);
+  SplitSelect& s = plan[r];
+  ids += r * k;
+  for (int i = tid; i < k; i += 256) ids[i] = -1;
+  __syncthreads();
+  if (!n) return;
+  const WideCut cut = s.cut;
+  if (!cut.ok) return radix_select(scores + size_t(r) * batch.context, ids, n, k);
+  for (unsigned i = tid; i < cut.above; i += 256) above[i] = s.above[i];
+  __syncthreads();
+  wide_finish(bins, tails, s.keys, s.positions, above, cut, ids, k);
 }
 
 __device__ __forceinline__ F32x4 unpack4(unsigned bytes, float scale) {
@@ -766,6 +1069,7 @@ struct alignas(32) Decoded {
   B16 key[16];
   uint16_t value[256];
 };
+static_assert(sizeof(IndexPanel) == kIndexPanelBytes && sizeof(Decoded) == 1024);
 static __global__ void DecodeKV(const DsaKvRow* rows, Decoded* decoded, int count,
                                 const int32_t* page_ids = nullptr, void* const* kv_segs = nullptr) {
   int row = blockIdx.x * 4 + threadIdx.x / 64, j = threadIdx.x % 64;
@@ -975,6 +1279,8 @@ inline hipError_t launch_dsa_pack_index(const float* q, const float* k, const fl
   return hipGetLastError();
 }
 
+inline constexpr int kDsaRowsInBlock = 8;
+
 // query[queries], pages[ceil(context/64)], scores[queries][context] with -inf for future positions.
 // CacheHint=6 requests slc dlc for the cold key scan. CacheHint=0 is the cached control.
 template <int CacheHint = 6, bool DraftShift = false>
@@ -984,19 +1290,43 @@ inline hipError_t launch_dsa_index_scores(const DsaIndexQuery* query, const DsaI
   if (!batch.valid()) return hipErrorInvalidValue;
   if (!batch.queries || !batch.context) return hipSuccess;
   if (!query || (!pages && !batch.idx_segs) || !scores) return hipErrorInvalidValue;
-  const dim3 grid((batch.context + 63) / 64, batch.queries);
-  dsa_detail::index_scores<CacheHint, DsaBatch, DraftShift><<<grid, 128, 0, stream>>>(query, pages, scores, batch);
+  if (batch.queries <= kDsaRowsInBlock) {
+    dsa_detail::index_scores_rows<CacheHint, DraftShift>
+        <<<(batch.context + 63) / 64, 128, 0, stream>>>(query, pages, scores, batch);
+  } else {
+    const dim3 grid((batch.context + 63) / 64, batch.queries);
+    dsa_detail::index_scores<CacheHint, DsaBatch, DraftShift><<<grid, 128, 0, stream>>>(query, pages, scores, batch);
+  }
   return hipGetLastError();
+}
+
+inline constexpr size_t dsa_select_workspace_bytes(int queries) {
+  return size_t(queries) * sizeof(dsa_detail::SplitSelect);
 }
 
 // Select up to k finite scores per causal prefix. Resolve ties by lower position.
 // ids[queries][k] contains ascending request-relative positions, then -1 padding.
+// With dsa_select_workspace_bytes(queries) of workspace, a few long rows
+// spread over every CU.
 inline hipError_t launch_dsa_select(const float* scores, int* ids, DsaBatch batch, int k,
-                                    hipStream_t stream) {
+                                    hipStream_t stream, void* workspace = nullptr) {
   if (!batch.valid() || k < 0 || k > kDsaTopK) return hipErrorInvalidValue;
   if (!batch.queries || !k) return hipSuccess;
   if ((batch.context && !scores) || !ids) return hipErrorInvalidValue;
-  dsa_detail::select_ids<><<<batch.queries, 256, 0, stream>>>(scores, ids, batch, k);
+  using namespace dsa_detail;
+  if (workspace && batch.queries <= kDsaRowsInBlock && batch.context >= 16384) {
+    auto* plan = static_cast<SplitSelect*>(workspace);
+    const dim3 grid(kSplitParts, batch.queries);
+    split_histogram<<<grid, 256, 0, stream>>>(scores, plan, batch);
+    split_plan<<<batch.queries, 256, 0, stream>>>(plan, batch, k);
+    split_compact<<<grid, 256, 0, stream>>>(scores, plan, batch);
+    split_finish<<<batch.queries, 256, 0, stream>>>(scores, ids, plan, batch, k);
+  } else if (batch.context >= 16384) {
+    // Long rows are read twice instead of five times.
+    select_wide<<<batch.queries, 256, 0, stream>>>(scores, ids, batch, k);
+  } else {
+    select_ids<><<<batch.queries, 256, 0, stream>>>(scores, ids, batch, k);
+  }
   return hipGetLastError();
 }
 

@@ -3,6 +3,7 @@
 #include "kernel_fixture.h"
 #include "../../engine/model/nemochonk/kernels/g64.h"
 #include "../../engine/model/nemochonk/kernels/batch_decode.h"
+#include "../../engine/model/nemochonk/kernels/expert_columns.h"
 
 #include <algorithm>
 #include <cassert>
@@ -308,6 +309,72 @@ static void Experts(bool down) {
   }
 }
 
+static void ExpertColumnLayout() {
+  constexpr int k=4096,n=768,matrix=k*n/2,experts=12;
+  std::vector<uint8_t> raw(experts*matrix),exponents(k*n/32);
+  for (auto& v:raw) v=rng();
+  for (size_t i=0;i<exponents.size();++i) exponents[i]=i/128%5==0 ? 100+rng()%40 : 119+rng()%4;
+  const auto packed=expert_scales::Pack<true>(exponents);
+  Buffer<uint8_t> rows(raw),striped(raw),columns(raw),work(5*matrix);
+  Buffer<uint32_t> scales(packed);
+  auto table=[&](uint8_t* base) {
+    std::vector<uint8_t*> planes(4*512);
+    for (int id=0;id<512;++id) {
+      planes[1024+id]=base+id%experts*size_t(matrix);
+      planes[1536+id]=reinterpret_cast<uint8_t*>(scales.ptr);
+    }
+    return planes;
+  };
+  Buffer<uint8_t*> striped_table(table(striped.ptr)),column_table(table(columns.ptr));
+  NK_CHECK(ColumnW2(column_table.ptr,experts,work.ptr,5));
+  linear::StripeW2<><<<dim3(n/16,experts,1),256>>>(striped_table.ptr);
+  NK_CHECK(hipGetLastError());
+  const auto got=columns.Get();
+  for (int i=0;i<200000;++i) {
+    const size_t e=rng()%experts,r=rng()%n,c=rng()%k;
+    const int a=raw[e*matrix+(r*k+c)/2]>>(4*(c&1))&15, b=got[e*matrix+(c*n+r)/2]>>(4*(r&1))&15;
+    assert(a==b);
+  }
+  auto* st=const_cast<const uint8_t* const*>(striped_table.ptr);
+  auto* ct=const_cast<const uint8_t* const*>(column_table.ptr);
+  for (int zeros:{0,84,100}) for (int rows:{1,2,3,4,8,16}) {
+    const int slots=rows*10;
+    std::vector<int> routes(slots);
+    for (int i=0;i<slots;++i) routes[i]=i%10==9 ? -1 : rows==8 ? i%10 : (i*7+i/10*(i%3))%experts;
+    auto data=Input(slots*k);
+    for (auto& v:data) v=int(rng()%100)<zeros ? 0.f : format::Expand(format::Bfloat(std::fabs(v)));
+    Buffer<int> ids(routes),perm(slots),ordinal(slots);
+    Buffer<Tile> tiles(TileBound(slots));
+    Buffer<float> x(data),y(slots*n),one(slots*n),ref(slots*n);
+    NK_CHECK(GroupRoutes<true>(ids.ptr,slots,tiles.ptr,perm.ptr,ordinal.ptr,nullptr));
+    NK_CHECK((ExpertDecodeGrouped<true,2,true>(st,tiles.ptr,perm.ptr,slots,x.ptr,ref.ptr,true,false,nullptr)));
+    NK_CHECK(ExpertColumns(ct,tiles.ptr,perm.ptr,slots,x.ptr,y.ptr));
+    NK_CHECK(ExpertColumns(ct,ids.ptr,slots,x.ptr,one.ptr));
+    const auto a=y.Get(),b=one.Get(),r=ref.Get();
+    assert(std::memcmp(a.data(),b.data(),a.size()*sizeof(float))==0);
+    double error=0,total=0;
+    for (size_t i=0;i<a.size();++i) error+=std::pow(double(a[i])-r[i],2),total+=std::pow(double(r[i]),2);
+    assert(error<=1e-10*total);
+  }
+  for (int slots:{10,40,200,640,1280}) {
+    std::vector<int> routes(slots);
+    for (int i=0;i<slots;++i) routes[i]=i%10==9 ? -1 : rng()%(slots<1000 ? experts : 9);
+    Buffer<int> ids(routes),perm(slots),ordinal(slots);
+    Buffer<Tile> tiles(TileBound<128>(slots));
+    NK_CHECK((GroupRoutes<false,128>(ids.ptr,slots,tiles.ptr,perm.ptr,ordinal.ptr,nullptr)));
+    std::vector<uint16_t> data(size_t(slots)*k);
+    for (auto& v:data) v=format::Bfloat((int(rng()%8193)-4096)/4097.f);
+    Buffer<uint16_t> x(data);
+    Buffer<float> y(slots*n),ref(slots*n);
+    const dim3 grid(n/64,TileBound<128>(slots));
+    linear::PackedW2<true><<<grid,128>>>(st,tiles.ptr,perm.ptr,x.ptr,ref.ptr,slots);
+    linear::PackedW2<true,linear::ColumnWeights><<<grid,128>>>(ct,tiles.ptr,perm.ptr,x.ptr,y.ptr,slots);
+    NK_CHECK(hipGetLastError());
+    assert(std::memcmp(y.Get().data(),ref.Get().data(),y.n*sizeof(float))==0);
+  }
+  std::puts("PASS column-major expert W2: layout, decode rows and prompt panels");
+}
+
 int main() {
   for (int bits:{4,5,6}) {
     Projection<false>(bits,128,3072);
@@ -328,6 +395,7 @@ int main() {
   WideBf(8);
   DraftHeads();
   CompactPlans();
+  ExpertColumnLayout();
   Experts(false);
   Experts(true);
   std::puts("PASS batched projections, draft heads and grouped experts match AR bitwise");

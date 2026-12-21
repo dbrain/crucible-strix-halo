@@ -117,6 +117,7 @@ struct DecodeProbe {
   fixture::Buffer<uint8_t> codes;
   fixture::Buffer<uint16_t> scales;
   fixture::Buffer<float> expected,actual;
+  fixture::Buffer<uint8_t> copy{1};
   kernels::g64::Matrix w;
   DecodeProbe(int n,int k,int bits,bool panel=false) :
       codes(Codes(n*k*bits/8)), scales(std::vector<uint16_t>(n*k/(bits==8 ? 64 : 32),0x3a80)),
@@ -127,6 +128,14 @@ struct DecodeProbe {
     return data;
   }
   gpu::Projection Target() { return {w,actual.ptr}; }
+  kernels::g64::Columns CopyColumns() {
+    check(hipFree(copy.ptr));
+    copy.n=kernels::g64::ColumnBytes(w.n,w.k);
+    check(hipMalloc(&copy.ptr,copy.n));
+    kernels::g64::Columns columns;
+    check(kernels::g64::PackColumns(w,copy.ptr,kernels::g64::kColumnRows,columns));
+    return columns;
+  }
   template<bool Round> void Compare(const float* x,int rows) {
     check(kernels::g64::Project<Round>(w,x,expected.ptr,rows,false,true));
     auto ref=expected.Get(), result=actual.Get();
@@ -146,13 +155,18 @@ void CheckDecodeGrids() {
   std::vector<float> input(16*4096);
   for (size_t i=0;i<input.size();++i) input[i]=RoundBf((int(i%1031)-515)*0.0017f);
   fixture::Buffer<float> src(input),work(input.size());
-  DecodeProbe q(384,kWidth,4), logits(96,kWidth,8), gate(kExperts,kWidth,8,true), down(kLatent,kWidth,5);
+  DecodeProbe q(384,kWidth,4), q6(384,kWidth,6), logits(96,kWidth,8), gate(kExperts,kWidth,8,true), down(kLatent,kWidth,5);
   DecodeProbe shared(384,kInner,5), up(384,kLatent,8);
   for (int m=1;m<=16;++m) {
     const float *x=src.ptr, *shortcut=src.ptr+128;
     auto* packed=PackWideInput(work,x,m*4096,m);
     gpu::ProjectInput<4,5>({packed,x,shortcut,q.Target(),{},{},logits.Target(),gate.Target(),down.Target()},m);
     q.Compare<true>(x,m);
+    logits.Compare<true>(x,m);
+    gate.Compare<false>(shortcut,m);
+    down.Compare<false>(shortcut,m);
+    gpu::ProjectInput<6,5,true>({x,x,shortcut,q6.Target(),{},{},logits.Target(),gate.Target(),down.Target()},m);
+    q6.Compare<true>(x,m);
     logits.Compare<true>(x,m);
     gate.Compare<false>(shortcut,m);
     down.Compare<false>(shortcut,m);
@@ -172,15 +186,16 @@ void CheckOutputWide() {
   DecodeProbe shared(kWidth,kInner,5), up(kWidth,kLatent,8);
   kernels::WideFactors factors{{{.25f,.5f,.75f},{.125f,.25f,.5f},{1.f,.75f,.25f},{.95f,.99f,.91f}}};
   kernels::WideWrite w{shared.actual.ptr,up.actual.ptr,nullptr,nullptr};
-  for (int i=0;i<16;++i) {
-    const int m=i+1;
+  const auto copy=shared.CopyColumns();
+  for (int i=0;i<16+copy.rows;++i) {
+    const int m=i%16+1;
     auto* x=src.ptr+i*32;
     auto* packed=PackWideInput(work,x,m*kInner,m);
     gpu::ProjectPair<5>(packed,shared.Target(),x+128,up.Target(),m);
     check(kernels::ApplyWide(nullptr,m,ref.ptr,{nullptr,gain.ptr,first.ptr},{nullptr,gain.ptr,second.ptr},w,factors));
     check(hipMemsetAsync(shared.actual.ptr,0,shared.actual.n*sizeof(float),0));
     check(hipMemsetAsync(up.actual.ptr,0,up.actual.n*sizeof(float),0));
-    gpu::ProjectWide(packed,shared.Target(),x+128,up.Target(),m,
+    gpu::ProjectWide(packed,shared.Target(),i<16 ? kernels::g64::Columns{} : copy,x+128,up.Target(),m,
         {streams.ptr,{nullptr,gain.ptr,a.ptr},{nullptr,gain.ptr,b.ptr},factors,done.ptr});
     if (streams.Get()!=ref.Get() || a.Get()!=first.Get() || b.Get()!=second.Get() || done.Get()[0])
       throw std::runtime_error("last-block wide residual differs");
@@ -196,11 +211,12 @@ void CheckDenseFinish() {
   fixture::Buffer<unsigned> done(std::vector<unsigned>{0});
   DecodeProbe dense(kWidth,kDenseWidth,5);
   kernels::WideFactors factors{{{.25f,.5f,.75f},{.125f,.25f,.5f},{1.f,.75f,.25f},{.95f,.99f,.91f}}};
-  for (int m:{1,4,2,3,5,8,16,9,1}) {
+  const auto copy=dense.CopyColumns();
+  for (auto columns:{kernels::g64::Columns{},copy}) for (int m:{1,4,2,3,5,8,16,9,1}) {
     check(kernels::g64::Project<true>(dense.w,src.ptr,dense.expected.ptr,m,false,true));
     const kernels::WideWrite w{dense.expected.ptr,nullptr,nullptr,nullptr};
     check(kernels::ApplyWide(nullptr,m,ref.ptr,{nullptr,gain.ptr,first.ptr},{nullptr,gain.ptr,second.ptr},w,factors));
-    gpu::ProjectWide<false>(PackWideInput(work,src.ptr,m*kDenseWidth,m),dense.Target(),nullptr,{},m,
+    gpu::ProjectWide<false>(PackWideInput(work,src.ptr,m*kDenseWidth,m),dense.Target(),columns,nullptr,{},m,
         {streams.ptr,{nullptr,gain.ptr,a.ptr},{nullptr,gain.ptr,b.ptr},factors,done.ptr});
     if (streams.Get()!=ref.Get() || a.Get()!=first.Get() || b.Get()!=second.Get() || done.Get()[0])
       throw std::runtime_error("last-block dense residual differs");

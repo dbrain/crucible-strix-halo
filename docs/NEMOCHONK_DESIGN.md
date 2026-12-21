@@ -3,7 +3,7 @@
 The target is [NemoChonk-Nano-95B-A7B-Preview](https://huggingface.co/mistralai/NemoChonk-Nano-95B-A7B-Preview/tree/9cd610c3f4de49ebdaed5ca745acee74757713d6).
 This document specifies the checkpoint and the reference operations.
 The default `gfx1151` path packs projections at load time.
-GDP inputs use Q4. Dense and shared FFNs and routed down projections use Q5.
+GDP inputs use Q4, or Q6 with `CRUCIBLE_NEMO_GDP_INPUT_BITS=6` (KL to exact 0.0141 -> 0.0112, about 10% slower decode; Q6 prompts take the expanded tiles instead of the Q4-only compact GDP product). Dense and shared FFNs and routed down projections use Q5.
 GDP outputs and DSA query, key, value and output projections use Q6.
 Each group of 32 weights shares a signed BF16 scale fitted by least squares.
 The router, index projections and first 65,536 output IDs use `Q8_G64`. The other 196,608 output IDs use Q6 with 32 weights per scale.
@@ -103,10 +103,14 @@ For each visible position j, sum `scaled_weight[h]*ReLU(dot(iq[h],ik[j]))` acros
 Select the highest 2,048 scores, or the entire causal prefix if shorter. Prefer the earlier position on ties.
 All 16 query heads use the same selected positions and the same K and V head.
 Compute `softmax_j(dot(q[h],k[j])/16)` over that set. Sum V with those probabilities. Concatenate the heads and apply `wo`.
+Packed prompt passes attend over a BF16-expanded prefix. `CRUCIBLE_NEMO_DEEP_ATTN=gather` (default) expands up to 262,144 keys, which changes numerics past 32,768 keys; `exact` expands up to 32,768 keys and keeps the per-row paged path beyond them. Both modes use the same index scores and selection.
 
 ### Dense FFN, shortcut MoE and MTP
 
 Use `A(x)=max(0,16*tanh(x/16))^2` and `FFN(x)=w2*A(w1*x)` for dense, routed and shared experts.
+`CRUCIBLE_NEMO_ZERO_SKIP=1..4` (default 0) skips the w2 columns where A(x) is zero in every row of the step. On real text that is 84% of the routed activations, 73% dense and 50% shared.
+The routed w2 codes move to a column-major layout in place, for every decode width and the prompt panels. Prompt panels read the same values; decode rows add them in another order, the same one for AR and verification.
+The dense and shared w2 get a column-major copy (0.52 GiB) for decode steps of up to that many rows, with unchanged output bits.
 Read the shortcut from the **pre-mixer** streams. Apply the separate shortcut RMS to obtain z.
 Select ten experts by `sigmoid(gate*z) + router_biases`. Normalize only their unbiased sigmoid scores to a sum of 3.16.
 Project z to 768. Compute the weighted sum of expert outputs, apply the latent RMS, then project back to 3,072.
@@ -272,6 +276,7 @@ For one stream with capacity C, reserve these bytes:
 | MTP KV and index | (1024 + 128 + 4) × C |
 | Reusable DSA workspace | 262,144 + 4 × C |
 | Fixed allowance for workspace, GDP bank, and snapshot bank (`1,280 MiB`) | 1,342,177,280 |
+| Packed only: expanded prompt prefix and index panels beyond the projection tiles | max(0, 1024 × min(max(C, 32,768), 262,144) + 12,288 × (⌈C/16⌉ + 64) − 113,246,208) |
 | Vision tower and scratch arena (default on; omit with `--no-vision`: `3,339,231,232` + `528 MiB`) | 3,892,879,360 |
 | Host snapshot prefix cache (default `--conversation-cache-mib 2048`) | 2,147,483,648 |
 
@@ -289,7 +294,7 @@ For N slots, add these allowances to the base:
 
 At 1,048,576 positions in one slot, the base reservation before shared buffers, suffix index, host cache, and reserve is:
 
-- Default packed (`CRUCIBLE_EXACT=0`): `64,678,793,920` bytes with vision enabled (`60,785,914,560` bytes with `--no-vision`).
+- Default packed (`CRUCIBLE_EXACT=0`): `65,640,075,968` bytes with vision enabled (`61,747,196,608` bytes with `--no-vision`).
 - Exact weights (`CRUCIBLE_EXACT=1`): `71,933,318,400` bytes with vision enabled (`68,040,439,040` bytes with `--no-vision`).
 
 The host cache has one budget for all slots. Admission checks both host and device memory before it allocates the extra slots.

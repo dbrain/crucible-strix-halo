@@ -10,6 +10,7 @@
 #include "../serve/serve_settings.h"
 
 #include <algorithm>
+#include <charconv>
 #include <chrono>
 #include <cmath>
 #include <iomanip>
@@ -211,6 +212,7 @@ OpenRequest ParseRequest(std::string_view json, const EngineInfo& info) {
     else if (k == "spec") r.spec = RequestInt(s);
     else if (k == "slot_context") r.slot_context = RequestInt(s);
     else if (k == "stop_ids") r.stop_ids = Tokens(s, kStopLimit, info.vocab);
+    else if (k == "score_ids") r.score_ids = Tokens(s, kStopLimit, info.vocab);
     else if (k == "default_stop") {
       if (!s.Peek('t') && !s.Peek('f')) throw std::runtime_error("default_stop must be a boolean");
       r.default_stop = s.Peek('t');
@@ -275,6 +277,8 @@ OpenRequest ParseRequest(std::string_view json, const EngineInfo& info) {
     throw std::runtime_error("a nonempty prompt and max_tokens must fit the slot");
   if (!fields.contains("default_stop")) r.default_stop = !fields.contains("stop_ids");
   if (r.default_stop && !r.stop_ids.empty()) throw std::runtime_error("default_stop cannot specify stop IDs");
+  if (fields.contains("score_ids") && (r.score_ids.empty() || r.max_tokens != 1))
+    throw std::runtime_error("score_ids needs at least one ID and max_tokens 1");
   if (r.spec < 0 || r.spec > nemochonk::kTreeDepth) throw std::runtime_error("spec must be in [0,5]");
   draft.spec = r.spec;
   CheckDecodePolicy(draft);
@@ -425,6 +429,16 @@ std::string EventLine(const Event& e, int context) {
   if (e.constraint_counts) {
     out << R"(,"constraint":)" << ConstraintCountsJson(*e.constraint_counts);
   }
+  if (!e.scores.empty()) {
+    out << R"(,"scores":[)";
+    for (size_t i = 0; i < e.scores.size(); ++i) {
+      // Shortest text that reads back to the same float.
+      char text[32];
+      const auto end = std::to_chars(text, text + sizeof(text), e.scores[i]).ptr;
+      out << (i ? "," : "") << std::string_view(text, end - text);
+    }
+    out << ']';
+  }
   out << '}';
   return std::move(out).str();
 }
@@ -528,6 +542,7 @@ class NemoServe final : public ServeBackend {
     int limit, generated, spec, mtp;
     std::vector<int> stops;
     int64_t proposed = 0;
+    size_t scores = 0;
   };
 
   void Error(const CommandLine& cmd, const std::string& text) {
@@ -555,6 +570,7 @@ class NemoServe final : public ServeBackend {
       slots_.emplace(cmd.id, Slot{e.slot_generation, request.ids.size(), e.cached_tokens, request.max_tokens, 0,
                                  std::max(request.spec,request.lookup), request.spec,
                                  request.default_stop ? std::vector<int>{info_.eos} : request.stop_ids});
+      slots_.at(cmd.id).scores = request.score_ids.size();
     }
     sink_(EventLine(e, info_.context));
   }
@@ -607,7 +623,7 @@ class NemoServe final : public ServeBackend {
         ++out.count;
         out.stopped = std::ranges::find(slot.stops, e.token) != slot.stops.end();
       } else if (e.kind == CRUCIBLE_EVENT_DONE) {
-        if (e.stopped != out.stopped || e.prompt_tokens != slot.prompt ||
+        if (e.stopped != (out.stopped || slot.scores) || e.scores.size() != slot.scores || e.prompt_tokens != slot.prompt ||
             e.completion_tokens != uint64_t(slot.generated + out.count) || e.cached_tokens > slot.prompt ||
             (e.slot_context && e.slot_context != info_.context))
           throw Failure(CRUCIBLE_E_ENGINE, "invalid NemoChonk completion");
@@ -633,8 +649,8 @@ class NemoServe final : public ServeBackend {
         slot.proposed = out.proposed;
       }
       slot.generated += out.count;
-      const bool expect_done = out.stopped || slot.generated == slot.limit || out.pool_limit;
-      if (!out.error && !out.paused && ((!out.count && slot.limit) || out.done != expect_done))
+      const bool expect_done = out.stopped || slot.generated == slot.limit || out.pool_limit || slot.scores;
+      if (!out.error && !out.paused && ((!out.count && slot.limit && !slot.scores) || out.done != expect_done))
         throw Failure(CRUCIBLE_E_ENGINE, "NemoChonk omitted a token or completion");
       if (out.done || out.error || out.paused) slots_.erase(id);  // The session already freed this request.
     }

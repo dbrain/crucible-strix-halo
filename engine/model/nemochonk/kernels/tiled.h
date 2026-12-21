@@ -155,7 +155,39 @@ struct W2Stage {
   U32x4 a[8][128], b[8][64];
 };
 
-template<int M,bool Packed>
+// Each thread loads 32 inputs of one output from the striped rows.
+template<bool Packed>
+struct StripedWeights {
+  const uint8_t* weight;
+  const uint8_t* scale;
+  int base;
+  U32x4 raw;
+  uint32_t code;
+
+  __device__ __forceinline__ StripedWeights(const uint8_t* w,const uint8_t* s,int first) :
+      weight(w), scale(s), base((first+threadIdx.x/2)*4096+(threadIdx.x&1)*32) {}
+  __device__ __forceinline__ const uint32_t* Codes() const { return reinterpret_cast<const uint32_t*>(scale); }
+  // Prefetch the code word with the weights and inputs. Wait until the
+  // next iteration to test its escape tag, after WMMA on the current strip.
+  __device__ __forceinline__ void Read(int j) {
+    __builtin_memcpy(&raw,weight+W2Offset((base+j)/2),sizeof(raw));
+    code=Packed ? Codes()[(base+j)/512] : scale[(base+j)/32];
+  }
+  __device__ __forceinline__ auto Table(int j) const {
+    return format::BfTable(Packed ? expert_scales::FromWord<true>(Codes(),code,(base+j)/32) : code);
+  }
+  __device__ __forceinline__ void Store(W2Stage& stage,const format::BfTable& lut) const {
+    const int t=threadIdx.x;
+#pragma unroll
+    for (int p=0;p<4;++p) {
+      unsigned v[4];
+      lut.Unpack(raw[p],v);
+      stage.b[(t&1)*4+p][(t/2)^((t&1)*4+p)]=__builtin_bit_cast(U32x4,v);
+    }
+  }
+};
+
+template<int M,class Weights>
 __device__ __forceinline__ void PackedBody(ExpertTable table,Tile tile,const int* perm,const uint16_t* x,
                                            float* y,int slots,W2Stage& stage) {
   constexpr int aLoads=M/16;
@@ -165,18 +197,11 @@ __device__ __forceinline__ void PackedBody(ExpertTable table,Tile tile,const int
   const int r0=M<=64 ? 0 : t/64*groups*16;
   const int c0=M<=64 ? (t/32)*16+lane%16 : ((t/32)&1)*32+lane%16;
   const int index=2*kExperts+tile.expert;
-  const auto* weight=table[index];
-  const auto* scale=table[index+kExperts];
-  const int base=(first+t/2)*4096+(t&1)*32;
-  const auto* codes=reinterpret_cast<const uint32_t*>(scale);
+  Weights weights(table[index],table[index+kExperts],first);
   Float8 acc[groups][outputs]={};
-  U32x4 raw,input[aLoads];
-  uint32_t code;
-  // Prefetch the code word with the weights and inputs. Wait until the
-  // next iteration to test its escape tag, after WMMA on the current strip.
+  U32x4 input[aLoads];
   auto read=[&](int j) {
-    __builtin_memcpy(&raw,weight+W2Offset((base+j)/2),sizeof(raw));
-    code=Packed ? codes[(base+j)/512] : scale[(base+j)/32];
+    weights.Read(j);
 #pragma unroll
     for (int l=0;l<aLoads;++l) {
       const int r=16*l+t/8;
@@ -188,16 +213,11 @@ __device__ __forceinline__ void PackedBody(ExpertTable table,Tile tile,const int
   read(0);
 #pragma unroll 1
   for (int j=0;j<4096;j+=64) {
-    const format::BfTable lut(Packed ? expert_scales::FromWord<true>(codes,code,(base+j)/32) : code);
+    const auto expanded=weights.Table(j);
     if (j) PackedSync();
 #pragma unroll
     for (int l=0;l<aLoads;++l) stage.a[t%8][(16*l+t/8)^(t%8)]=input[l];
-#pragma unroll
-    for (int p=0;p<4;++p) {
-      unsigned v[4];
-      lut.Unpack(raw[p],v);
-      stage.b[(t&1)*4+p][(t/2)^((t&1)*4)]=__builtin_bit_cast(U32x4,v);
-    }
+    weights.Store(stage,expanded);
     if (j+64<4096) read(j+64);
     PackedSync();
 #pragma unroll
@@ -205,8 +225,8 @@ __device__ __forceinline__ void PackedBody(ExpertTable table,Tile tile,const int
       Short16 rhs[outputs];
 #pragma unroll
       for (int h=0;h<outputs;++h) {
-        const int col=(c0+16*h)^(p&4);
-        const U32x4 b[2]={stage.b[p][col],stage.b[p+1][col]};
+        const int col=c0+16*h;
+        const U32x4 b[2]={stage.b[p][col^p],stage.b[p+1][col^(p+1)]};
         rhs[h]=__builtin_bit_cast(Short16,b);
       }
 #pragma unroll
@@ -230,7 +250,7 @@ __device__ __forceinline__ void PackedBody(ExpertTable table,Tile tile,const int
   }
 }
 
-template<bool Packed=false>
+template<bool Packed=false,class Weights=StripedWeights<Packed>>
 static __global__ void __launch_bounds__(128) PackedW2(
     ExpertTable table,const Tile* tiles,const int* perm,
     const uint16_t* x,float* y,int slots) {
@@ -241,7 +261,7 @@ static __global__ void __launch_bounds__(128) PackedW2(
     return;
   }
   __shared__ W2Stage stage;
-  auto call=[&]<int M>() {PackedBody<M,Packed>(table,tile,perm,x,y,slots,stage);};
+  auto call=[&]<int M>() {PackedBody<M,Weights>(table,tile,perm,x,y,slots,stage);};
   if (tile.span<=16) call.template operator()<16>();
   else if (tile.span<=32) call.template operator()<32>();
   else if (tile.span<=48) call.template operator()<48>();

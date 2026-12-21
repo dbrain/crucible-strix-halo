@@ -77,12 +77,12 @@ __device__ __forceinline__ bool Q8Range(unsigned& wave,Projection p,const float*
 // GDP: Q4 QKV/gate + Q8 decay/beta. DSA: Q6 QKV + Q8 index key.
 // Draft DSA uses Q4 for all four. In each case the shortcut is already
 // available, so the same grid can produce both routing inputs early.
-template<int Rows,int Bits,int Down>
+template<int Rows,int Bits,int Down,bool Gdp>
 __global__ void __launch_bounds__(k::linear::kNemoThreads) InputProjections(InputGrid p,int rows) {
   unsigned wave=blockIdx.x*k::linear::kWaves+threadIdx.x/32;
-  constexpr bool packed=Rows>6 && Bits==4 && Down==5;
+  constexpr bool packed=Rows>6 && Bits==4 && Gdp;
   if (LowRange<Rows,Bits,true,false,packed>(wave,p.main,p.x,rows)) return;
-  if constexpr (Bits==4 && Down==5) {
+  if constexpr (Gdp) {
     if (Q8Range<Rows,false,true>(wave,p.index,p.raw,rows)) return;
   } else {
     if (LowRange<Rows,Bits>(wave,p.key,p.x,rows) || LowRange<Rows,Bits>(wave,p.value,p.x,rows)) return;
@@ -111,15 +111,15 @@ template<class Launch> inline void DecodeWidth(int rows,Launch launch) {
   HIP_OK(hipGetLastError());
 }
 
-template<int Bits,int Down>
+template<int Bits,int Down,bool Gdp=Bits==4 && Down==5>
 inline void ProjectInput(InputGrid p,int rows) {
   DecodeWidth(rows,[&]<int R>() {
-    constexpr bool packed=R>6 && Bits==4 && Down==5;
+    constexpr bool packed=R>6 && Bits==4 && Gdp;
     constexpr int cols=k::g64::kLowCols<Bits,R,packed>, panel=R>=4 ? 2 : 1;
-    constexpr int index=Down==4 ? cols : Bits==4 && R<=4 ? 1 : panel;
+    constexpr int index=Down==4 ? cols : Gdp ? (R>4 ? 2 : 1) : Bits==4 && R<=4 ? 1 : panel;
     const int waves=(p.main.w.n+p.key.w.n+p.value.w.n)/cols+p.index.w.n/index+
                     p.gate.w.n/panel+p.down.w.n/k::g64::kLowCols<Down,R>;
-    InputProjections<R,Bits,Down><<<waves/k::linear::kWaves,k::linear::kNemoThreads>>>(p,rows);
+    InputProjections<R,Bits,Down,Gdp><<<waves/k::linear::kWaves,k::linear::kNemoThreads>>>(p,rows);
   });
 }
 
@@ -190,15 +190,37 @@ __global__ void __launch_bounds__(k::linear::kNemoThreads) ExpertProjection(Expe
   LowRange<Rows,Bits,true,true>(wave,p,x,rows);
 }
 
+// The same grid over the column-major W2, with 128 outputs per block.
+template<int Rows,int Bits>
+__global__ void __launch_bounds__(k::linear::kNemoThreads) ExpertColumnProjection(
+    ExpertGrid e,Projection p,const float* x,int rows,int groups) {
+  if (blockIdx.y<unsigned(groups)) {
+    __shared__ k::linear::ColumnStage stage;
+    if constexpr (Rows>1)
+      k::linear::ColumnQueue(e.table,e.scratch->tiles,e.scratch->perm,e.x,e.y,(Rows>6 ? rows : Rows)*kTop,
+                             blockIdx.y,groups,stage);
+    else k::linear::ColumnSlot(e.table,e.ids,blockIdx.y,e.x,e.y,stage);
+    return;
+  }
+  unsigned wave=((blockIdx.y-groups)*gridDim.x+blockIdx.x)*k::linear::kWaves+threadIdx.x/32;
+  LowRange<Rows,Bits,true,true>(wave,p,x,rows);
+}
+
 template<int Bits,bool Down>
 inline void ProjectExperts(ExpertGrid e,Projection p,const float* x,int rows) {
   DecodeWidth(rows,[&]<int R>() {
-    constexpr int waves=k::linear::kWaves, blocks=(Down ? kLatent : kInner)/(waves*2);
+    const bool columns=Down && ZeroSkipRows();
+    constexpr int waves=k::linear::kWaves;
+    const int blocks=columns ? k::linear::kColumnBlocks : (Down ? kLatent : kInner)/(waves*2);
     const int extra=p.w.n/(waves*k::g64::kLowCols<Bits,R>);
     if constexpr (R>1 && !Down)
       HIP_OK(k::GroupRoutes<true>(e.ids,rows*kTop,e.scratch->tiles,e.scratch->perm,e.scratch->ordinal,nullptr));
     const int groups=R==1 ? kTop : R<=4 ? R*kTop : (rows*kTop+3)/4;
     const dim3 grid(blocks,groups+(extra+blocks-1)/blocks);
+    if constexpr (Down) if (columns) {
+      ExpertColumnProjection<R,Bits><<<grid,k::linear::kNemoThreads>>>(e,p,x,rows,groups);
+      return;
+    }
     ExpertProjection<R,Bits,Down><<<grid,k::linear::kNemoThreads>>>(e,p,x,rows,groups);
   });
 }
@@ -300,10 +322,17 @@ __global__ void __launch_bounds__(256) WideGdp(WideFinish finish,k::WideWrite w)
 }
 
 template<bool Routed=true>
-inline void ProjectWide(const float* x,Projection shared,const float* mixture,Projection up,int rows,WideFinish finish) {
+inline void ProjectWide(const float* x,Projection shared,k::g64::Columns columns,const float* mixture,Projection up,
+                        int rows,WideFinish finish) {
   DecodeWidth(rows,[&]<int R>() {
     constexpr bool packed=R>6;
-    if constexpr (Routed) {
+    if (rows<=columns.rows) {
+      if constexpr (R<=k::g64::kColumnRows) {
+        HIP_OK(k::g64::ProjectColumns<R>(columns,x,shared.y));
+        if constexpr (Routed)
+          OutputPair<R,5><<<kWidth/k::linear::kWaves,k::linear::kNemoThreads>>>(x,{},mixture,up,rows);
+      }
+    } else if constexpr (Routed) {
       constexpr int waves=kWidth/k::g64::kLowCols<5,R,packed>+kWidth/(R>4 ? 2 : 1);
       OutputPair<R,5><<<waves/k::linear::kWaves,k::linear::kNemoThreads>>>(x,shared,mixture,up,rows);
     } else if constexpr (packed) {

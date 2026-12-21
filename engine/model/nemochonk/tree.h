@@ -124,13 +124,20 @@ TreeWindow PlanTree(int root, Propose propose, int depth = 3, int budget = 4) {
   return w;
 }
 
+// Reach probabilities that pay for another draft or verify row.
+struct TreeCosts {
+  float first = .25f, extend = .45f, extra = .22f, extra_wide = .28f, alternate = .26f;
+};
+// Measured on the 16 compute units of gfx1150, where a verify row costs a larger share of a step.
+inline constexpr TreeCosts kNarrowTree{.35f, .55f, .30f, .36f, .34f};
+
 // Two-branch tree planner with batched step-1 drafting: when the root has a
 // competitive alternate (d1_alt), step 1 drafts both d1 -> d2a and d1_alt -> d2b
 // in one m=2 draft pass, allowing a true 2-branch subtree [r0->d1->d2->d3, r0->d1_alt->d2b]
 // within the fast R<=6 verify budget.
 template<class ProposeOne, class ProposePair>
 TreeWindow PlanTree2(int root, ProposeOne propose_one, ProposePair propose_pair,
-                     int depth = 3, int budget = 6, bool allow_pair = true) {
+                     int depth = 3, int budget = 6, bool allow_pair = true, TreeCosts costs = {}) {
   TreeWindow w;
   w.tokens[0] = root;
   budget = std::min(budget, int(w.tokens.size()));
@@ -138,7 +145,7 @@ TreeWindow PlanTree2(int root, ProposeOne propose_one, ProposePair propose_pair,
   if (depth < 1) return w;
 
   const auto a = propose_one(0, root);
-  constexpr float kFirst = .25f, kExtend = .45f, kExtra = .22f, kExtraWide = .28f, kAltDraft = .26f;
+  const auto [kFirst, kExtend, kExtra, kExtraWide, kAltDraft] = costs;
   if (a.first < 0 || a.primary < kFirst) return w;
   w.Append(a.first);
 

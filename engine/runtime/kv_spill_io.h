@@ -33,6 +33,7 @@
 #include <thread>
 #include <unistd.h>
 #include <unordered_map>
+#include <unordered_set>
 #include <vector>
 
 namespace crucible::nemochonk {
@@ -564,6 +565,8 @@ struct SpillStoreConfig {
   BlockDigest runtime_identity{};
 };
 
+enum class SpillKind : uint8_t { Page, Gdp, OffGrid };
+
 struct CompletedSpill {
   int32_t page_id = kInvalidPageId;
   bool is_gdp = false;
@@ -665,7 +668,7 @@ class KvPageSpillStore {
     {
       std::lock_guard<std::mutex> lock(mu_);
       queue_.push_back(
-          SpillJob{page_id, /*is_gdp=*/false, is_protected, SpillTicket{}, day_id, key, std::move(payload)});
+          SpillJob{page_id, SpillKind::Page, is_protected, SpillTicket{}, day_id, key, std::move(payload)});
     }
     cv_.notify_one();
   }
@@ -676,7 +679,7 @@ class KvPageSpillStore {
     {
       std::lock_guard<std::mutex> lock(mu_);
       queue_.push_back(
-          SpillJob{kInvalidPageId, /*is_gdp=*/false, is_protected, aux_ticket, day_id, key, std::move(payload)});
+          SpillJob{kInvalidPageId, SpillKind::Page, is_protected, aux_ticket, day_id, key, std::move(payload)});
     }
     cv_.notify_one();
   }
@@ -687,9 +690,68 @@ class KvPageSpillStore {
     {
       std::lock_guard<std::mutex> lock(mu_);
       queue_.push_back(
-          SpillJob{kInvalidPageId, /*is_gdp=*/true, is_protected, aux_ticket, day_id, key, std::move(payload)});
+          SpillJob{kInvalidPageId, SpillKind::Gdp, is_protected, aux_ticket, day_id, key, std::move(payload)});
     }
     cv_.notify_one();
+  }
+
+  // Write-through copies of cached state for restart reuse, charged as auxiliary writes. False when the
+  // same file is already on disk or queued: the caller then still owns `ticket`.
+  bool EnqueuePersist(SpillKind kind, const PageKey& key, std::vector<uint8_t> payload, SpillTicket ticket,
+                      uint64_t day_id) {
+    return Persist(SpillJob{kInvalidPageId, kind, false, ticket, day_id, key, std::move(payload), FileName(kind, key), 0, true});
+  }
+
+  // An off-grid checkpoint is indexed by the chain hash of its last full block, so a lookup can find it
+  // before it knows the tail length; `key` hashes the whole prefix and the tail's images.
+  bool EnqueueOffGrid(const PageKey& parent, const PageKey& key, uint32_t rem, std::vector<uint8_t> payload,
+                      SpillTicket ticket, uint64_t day_id) {
+    return Persist(SpillJob{kInvalidPageId, SpillKind::OffGrid, false, ticket, day_id, key, std::move(payload),
+                            OffGridName(parent, key, rem), rem, true});
+  }
+
+  bool HasPersisted(SpillKind kind, const PageKey& key) {
+    {
+      std::lock_guard<std::mutex> lock(mu_);
+      if (PendingLocked(kind, key)) return true;
+    }
+    std::lock_guard<std::mutex> lock(disk_mu_);
+    return disk_map_.contains(FileName(kind, key));
+  }
+
+  bool HasOffGrid(const PageKey& parent, const PageKey& key, uint32_t rem) {
+    return Queued(OffGridName(parent, key, rem));
+  }
+
+  std::vector<uint32_t> OffGridLengths(const PageKey& parent) {
+    std::lock_guard<std::mutex> lock(disk_mu_);
+    const auto it = off_grid_index_.find(ParentStem(parent));
+    return it == off_grid_index_.end() ? std::vector<uint32_t>{} : it->second;
+  }
+
+  bool TryReloadOffGrid(const PageKey& parent, const PageKey& key, uint32_t rem, size_t payload_bytes,
+                        std::vector<uint8_t>& out) {
+    const std::string name = OffGridName(parent, key, rem);
+    {
+      std::lock_guard<std::mutex> lock(disk_mu_);
+      if (!disk_map_.contains(name)) return false;
+    }
+    std::vector<uint8_t> buf(kHeaderBytes + payload_bytes + kDigestBytes);
+    if (!ReadVerifiedFile(name, kOffGridMagic, key, payload_bytes, buf, rem)) {
+      RemoveDiskEntry(name);
+      return false;
+    }
+    out.assign(buf.begin() + static_cast<std::ptrdiff_t>(kHeaderBytes),
+               buf.begin() + static_cast<std::ptrdiff_t>(kHeaderBytes + payload_bytes));
+    TouchDiskEntry(name);
+    return true;
+  }
+
+  // An evicted page that a write-through already persisted completes without a rewrite. It reports no
+  // success so the wear budget, like the ledger, counts only bytes actually written.
+  void CompleteUnwritten(int32_t page_id) {
+    std::lock_guard<std::mutex> lock(mu_);
+    completed_.push_back(CompletedSpill{page_id, false, SpillTicket{}, false, 0});
   }
 
   // Drains finished async spills in O(1) without blocking.
@@ -721,17 +783,23 @@ class KvPageSpillStore {
 
   bool HasPending(const PageKey& key, bool gdp) {
     std::lock_guard<std::mutex> lock(mu_);
-    if (writing_ && writing_gdp_ == gdp && writing_key_ == key) return true;
-    for (const SpillJob& job : queue_) {
-      if (job.is_gdp == gdp && job.key == key) return true;
+    return PendingLocked(gdp ? SpillKind::Gdp : SpillKind::Page, key);
+  }
+
+  // Waits out a queued write of `key`, then says whether the file is on disk. An evicted block whose write is
+  // still queued is in neither tier; recomputing it costs far more than the write.
+  bool AwaitWritten(SpillKind kind, const PageKey& key) {
+    {
+      std::unique_lock<std::mutex> lock(mu_);
+      done_cv_.wait(lock, [&] { return !PendingLocked(kind, key); });
     }
-    return false;
+    std::lock_guard<std::mutex> lock(disk_mu_);
+    return disk_map_.contains(FileName(kind, key));
   }
 
   bool HasPage(const PageKey& key) {
-    const std::string name = PageFileStem(key) + ".kvp";
     std::lock_guard<std::mutex> lock(disk_mu_);
-    return disk_map_.contains(name);
+    return disk_map_.contains(FileName(SpillKind::Page, key));
   }
 
   // Reads and verifies a spilled KV page from SSD into `dst` (size `dst_bytes`).
@@ -814,19 +882,85 @@ class KvPageSpillStore {
  private:
   static constexpr char kKvMagic[8] = {'C', 'R', 'K', 'V', 'P', '0', '0', '2'};
   static constexpr char kGdpMagic[8] = {'C', 'R', 'G', 'D', 'P', '0', '0', '2'};
+  static constexpr char kOffGridMagic[8] = {'C', 'R', 'O', 'G', 'C', '0', '0', '1'};
   static constexpr size_t kHeaderBytes = 8 + 4 + 4 + 32 + 32 + 32 + 32;  // 144 bytes (includes runtime_identity)
   static constexpr size_t kDigestBytes = 32;
   static constexpr uint32_t kFlagProtected = 1u;
 
   struct SpillJob {
     int32_t page_id = kInvalidPageId;
-    bool is_gdp = false;
+    SpillKind kind = SpillKind::Page;
     bool is_protected = false;
     SpillTicket aux_ticket{};
     uint64_t day_id = 0;
     PageKey key{};
     std::vector<uint8_t> payload;
+    std::string name{};
+    uint32_t aux = 0;
+    bool persist = false;
   };
+
+  std::string FileName(SpillKind kind, const PageKey& key) const {
+    return PageFileStem(key) + (kind == SpillKind::Gdp ? ".gdp" : ".kvp");
+  }
+
+  std::string ParentStem(const PageKey& parent) const {
+    return PageFileStem(PageKey{parent.tenant, parent.prefix_block_hash, BlockDigest{}});
+  }
+
+  std::string OffGridName(const PageKey& parent, const PageKey& key, uint32_t rem) const {
+    return ParentStem(parent) + "-" + std::to_string(rem) + "-" + PageFileStem(key) + ".ogc";
+  }
+
+  static std::optional<std::pair<std::string, uint32_t>> ParseOffGridName(const std::string& name) {
+    if (!name.ends_with(".ogc")) return std::nullopt;
+    const size_t a = name.find('-');
+    if (a == std::string::npos || name.find('-', a + 1) == std::string::npos) return std::nullopt;
+    return std::pair{name.substr(0, a), uint32_t(std::strtoul(name.c_str() + a + 1, nullptr, 10))};
+  }
+
+  void IndexAddLocked(const std::string& name) {
+    if (const auto parsed = ParseOffGridName(name)) off_grid_index_[parsed->first].push_back(parsed->second);
+  }
+
+  void IndexRemoveLocked(const std::string& name) {
+    const auto parsed = ParseOffGridName(name);
+    if (!parsed) return;
+    const auto it = off_grid_index_.find(parsed->first);
+    if (it == off_grid_index_.end()) return;
+    auto& lens = it->second;
+    if (const auto pos = std::find(lens.begin(), lens.end(), parsed->second); pos != lens.end()) lens.erase(pos);
+    if (lens.empty()) off_grid_index_.erase(it);
+  }
+
+  bool PendingLocked(SpillKind kind, const PageKey& key) const {
+    if (writing_ && writing_kind_ == kind && writing_key_ == key) return true;
+    return std::any_of(queue_.begin(), queue_.end(),
+                       [&](const SpillJob& job) { return job.kind == kind && job.key == key; });
+  }
+
+  bool Queued(const std::string& name) {
+    {
+      std::lock_guard<std::mutex> lock(mu_);
+      if (pending_names_.contains(name)) return true;
+    }
+    std::lock_guard<std::mutex> lock(disk_mu_);
+    return disk_map_.contains(name);
+  }
+
+  bool Persist(SpillJob job) {
+    {
+      std::lock_guard<std::mutex> lock(disk_mu_);
+      if (disk_map_.contains(job.name)) return false;
+    }
+    {
+      std::lock_guard<std::mutex> lock(mu_);
+      if (!pending_names_.insert(job.name).second) return false;
+      queue_.push_back(std::move(job));
+    }
+    cv_.notify_one();
+    return true;
+  }
 
   struct DiskEntry {
     std::string name;
@@ -922,6 +1056,12 @@ class KvPageSpillStore {
       return;
     }
     const uid_t my_uid = ::geteuid();
+    struct Found {
+      timespec mtime{};
+      DiskEntry entry;
+      bool is_protected = false;
+    };
+    std::vector<Found> found;
     while (struct dirent* ent = ::readdir(dir)) {
       const std::string name(ent->d_name);
       if (name == "." || name == "..") continue;
@@ -929,37 +1069,44 @@ class KvPageSpillStore {
         ::unlinkat(dir_fd_.Get(), name.c_str(), 0);
         continue;
       }
-      if (!name.ends_with(".kvp") && !name.ends_with(".gdp")) continue;
+      if (!name.ends_with(".kvp") && !name.ends_with(".gdp") && !name.ends_with(".ogc")) continue;
       struct stat st{};
       if (::fstatat(dir_fd_.Get(), name.c_str(), &st, AT_SYMLINK_NOFOLLOW) != 0 ||
           !S_ISREG(st.st_mode) || st.st_uid != my_uid) {
         continue;
       }
-      const uint64_t bytes = static_cast<uint64_t>(std::max<off_t>(0, st.st_size));
       bool is_protected = false;
-      const int fd = ::openat(dir_fd_.Get(), name.c_str(), O_RDONLY | O_NOFOLLOW | O_CLOEXEC);
-      if (fd >= 0) {
-        std::array<uint8_t, 16> prefix{};
-        if (ReadAll(fd, prefix.data(), prefix.size())) {
-          is_protected = (GetU32(prefix.data() + 12) & kFlagProtected) != 0;
+      if (!name.ends_with(".ogc")) {
+        const int fd = ::openat(dir_fd_.Get(), name.c_str(), O_RDONLY | O_NOFOLLOW | O_CLOEXEC);
+        if (fd >= 0) {
+          std::array<uint8_t, 16> prefix{};
+          if (ReadAll(fd, prefix.data(), prefix.size())) {
+            is_protected = (GetU32(prefix.data() + 12) & kFlagProtected) != 0;
+          }
+          ::close(fd);
         }
-        ::close(fd);
       }
-      if (is_protected) {
-        protected_lru_.push_back(DiskEntry{name, bytes});
-        disk_map_[name] = DiskMapEntry{std::prev(protected_lru_.end()), true};
-        protected_used_bytes_ += bytes;
-      } else {
-        probation_lru_.push_back(DiskEntry{name, bytes});
-        disk_map_[name] = DiskMapEntry{std::prev(probation_lru_.end()), false};
-      }
+      found.push_back({st.st_mtim, DiskEntry{name, static_cast<uint64_t>(std::max<off_t>(0, st.st_size))}, is_protected});
+    }
+    ::closedir(dir);
+    // Hits refresh mtime, so the oldest mtime is the least recently used entry across restarts.
+    std::sort(found.begin(), found.end(), [](const Found& a, const Found& b) {
+      return a.mtime.tv_sec != b.mtime.tv_sec ? a.mtime.tv_sec < b.mtime.tv_sec : a.mtime.tv_nsec < b.mtime.tv_nsec;
+    });
+    for (auto& f : found) {
+      const std::string name = f.entry.name;
+      const uint64_t bytes = f.entry.bytes;
+      auto& lru = f.is_protected ? protected_lru_ : probation_lru_;
+      lru.push_back(std::move(f.entry));
+      disk_map_[name] = DiskMapEntry{std::prev(lru.end()), f.is_protected};
+      if (f.is_protected) protected_used_bytes_ += bytes;
       disk_used_bytes_ += bytes;
+      IndexAddLocked(name);
       if (name.ends_with(".kvp")) {
         ++spilled_kv_pages_;
         spilled_kv_bytes_ += bytes;
       }
     }
-    ::closedir(dir);
     DemoteProtectedToCapLocked();
     EnforceDiskCapLocked(0);
   }
@@ -990,6 +1137,7 @@ class KvPageSpillStore {
         protected_used_bytes_ = protected_used_bytes_ >= victim.bytes ? protected_used_bytes_ - victim.bytes : 0;
       }
       disk_map_.erase(victim.name);
+      IndexRemoveLocked(victim.name);
       disk_used_bytes_ = disk_used_bytes_ >= victim.bytes ? disk_used_bytes_ - victim.bytes : 0;
       if (victim.name.ends_with(".kvp")) {
         if (spilled_kv_pages_ > 0) --spilled_kv_pages_;
@@ -1015,6 +1163,7 @@ class KvPageSpillStore {
         probation_lru_.erase(it->second.it);
       }
       disk_map_.erase(it);
+      IndexRemoveLocked(name);
     }
     EnforceDiskCapLocked(bytes);
     if (is_protected) {
@@ -1031,6 +1180,7 @@ class KvPageSpillStore {
       ++spilled_kv_pages_;
       spilled_kv_bytes_ += bytes;
     }
+    IndexAddLocked(name);
   }
 
   void TouchDiskEntry(const std::string& name) {
@@ -1046,6 +1196,7 @@ class KvPageSpillStore {
         protected_used_bytes_ += promoted.bytes;
         DemoteProtectedToCapLocked();
       }
+      ::utimensat(dir_fd_.Get(), name.c_str(), nullptr, AT_SYMLINK_NOFOLLOW);
     }
   }
 
@@ -1065,19 +1216,20 @@ class KvPageSpillStore {
         probation_lru_.erase(it->second.it);
       }
       disk_map_.erase(it);
+      IndexRemoveLocked(name);
     }
     ::unlinkat(dir_fd_.Get(), name.c_str(), 0);
   }
 
   bool WriteVerifiedFile(const std::string& name, const char magic[8], const PageKey& key,
-                         const uint8_t* payload, size_t payload_bytes, bool is_protected) {
+                         const uint8_t* payload, size_t payload_bytes, bool is_protected, uint32_t aux = 0) {
     const uint64_t total_bytes = kHeaderBytes + payload_bytes + kDigestBytes;
     if (total_bytes > cfg_.max_disk_bytes || payload_bytes > std::numeric_limits<uint32_t>::max()) return false;
 
     std::array<uint8_t, kHeaderBytes> hdr{};
     std::memcpy(hdr.data(), magic, 8);
     PutU32(hdr.data() + 8, static_cast<uint32_t>(payload_bytes));
-    PutU32(hdr.data() + 12, is_protected ? kFlagProtected : 0u);
+    PutU32(hdr.data() + 12, aux | (is_protected ? kFlagProtected : 0u));
     std::memcpy(hdr.data() + 16, cfg_.runtime_identity.data(), 32);
     std::memcpy(hdr.data() + 48, key.tenant.data(), 32);
     std::memcpy(hdr.data() + 80, key.prefix_block_hash.data(), 32);
@@ -1109,7 +1261,8 @@ class KvPageSpillStore {
   }
 
   bool ReadVerifiedFile(const std::string& name, const char magic[8], const PageKey& expected_key,
-                        size_t expected_payload_bytes, std::vector<uint8_t>& buf) {
+                        size_t expected_payload_bytes, std::vector<uint8_t>& buf,
+                        std::optional<uint32_t> aux = std::nullopt) {
     const int fd = ::openat(dir_fd_.Get(), name.c_str(), O_RDONLY | O_NOFOLLOW | O_CLOEXEC);
     if (fd < 0) return false;
     StateFd owned(fd);
@@ -1120,7 +1273,10 @@ class KvPageSpillStore {
     }
     if (!ReadAll(fd, buf.data(), buf.size())) return false;
     if (std::memcmp(buf.data(), magic, 8) != 0) return false;
-    if (GetU32(buf.data() + 8) != expected_payload_bytes) return false;
+    if (GetU32(buf.data() + 8) != expected_payload_bytes ||
+        (aux && GetU32(buf.data() + 12) != *aux)) {
+      return false;
+    }
     if (std::memcmp(buf.data() + 16, cfg_.runtime_identity.data(), 32) != 0 ||
         std::memcmp(buf.data() + 48, expected_key.tenant.data(), 32) != 0 ||
         std::memcmp(buf.data() + 80, expected_key.prefix_block_hash.data(), 32) != 0 ||
@@ -1143,8 +1299,8 @@ class KvPageSpillStore {
         job = std::move(queue_.front());
         queue_.pop_front();
         writing_ = true;
+        writing_kind_ = job.kind;
         writing_key_ = job.key;
-        writing_gdp_ = job.is_gdp;
       }
       bool ok = false;
       const uint64_t payload_bytes = job.payload.size();
@@ -1152,10 +1308,9 @@ class KvPageSpillStore {
         if (cfg_.write_delay_ms > 0) {
           std::this_thread::sleep_for(std::chrono::milliseconds(cfg_.write_delay_ms));
         }
-        const std::string ext = job.is_gdp ? ".gdp" : ".kvp";
-        const char* magic = job.is_gdp ? kGdpMagic : kKvMagic;
-        const std::string name = PageFileStem(job.key) + ext;
-        ok = WriteVerifiedFile(name, magic, job.key, job.payload.data(), job.payload.size(), job.is_protected);
+        const char* magic = job.kind == SpillKind::Gdp ? kGdpMagic : job.kind == SpillKind::OffGrid ? kOffGridMagic : kKvMagic;
+        const std::string name = job.name.empty() ? FileName(job.kind, job.key) : job.name;
+        ok = WriteVerifiedFile(name, magic, job.key, job.payload.data(), job.payload.size(), job.is_protected, job.aux);
         if (ok) {
           PersistDailyLedgerWrite(job.day_id, payload_bytes);
           RecordWriteRateSample(payload_bytes);
@@ -1165,9 +1320,10 @@ class KvPageSpillStore {
       }
       {
         std::lock_guard<std::mutex> lock(mu_);
-        completed_.push_back(CompletedSpill{job.page_id, job.is_gdp, job.aux_ticket, ok, ok ? payload_bytes : 0});
+        if (job.persist) pending_names_.erase(job.name);
+        const bool auxiliary = job.persist || job.kind == SpillKind::Gdp;
+        completed_.push_back(CompletedSpill{job.page_id, auxiliary, job.aux_ticket, ok, ok ? payload_bytes : 0});
         writing_ = false;
-        writing_key_.reset();
       }
       done_cv_.notify_all();
     }
@@ -1213,6 +1369,7 @@ class KvPageSpillStore {
   uint64_t protected_used_bytes_ = 0;
   uint64_t spilled_kv_pages_ = 0;
   uint64_t spilled_kv_bytes_ = 0;
+  std::unordered_map<std::string, std::vector<uint32_t>> off_grid_index_;
   std::atomic<uint64_t> pages_reloaded_{0};
 
   std::mutex rate_mu_;
@@ -1223,9 +1380,10 @@ class KvPageSpillStore {
   std::condition_variable done_cv_;
   std::deque<SpillJob> queue_;
   std::vector<CompletedSpill> completed_;
+  std::unordered_set<std::string> pending_names_;
   bool writing_ = false;
-  bool writing_gdp_ = false;
-  std::optional<PageKey> writing_key_;  // Guarded by mu_.
+  SpillKind writing_kind_ = SpillKind::Page;  // job in progress while writing_; guarded by mu_
+  PageKey writing_key_{};
   bool stop_ = false;
   std::thread worker_;
 };

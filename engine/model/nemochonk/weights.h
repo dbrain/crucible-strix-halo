@@ -7,11 +7,16 @@
 #include <deque>
 #include <memory>
 #include <new>
+#include "kernels/dsa.h"
+#include "zero_skip.h"
+#include "gdp_input_bits.h"
 #ifdef __HIPCC__
 #include "../../gfx1151/common.h"
 #include "kernels/gdp.h"
 #include "kernels/huffman_device.h"
 #include "kernels/g64.h"
+#include "kernels/columns.h"
+#include "kernels/expert_columns.h"
 #endif
 
 namespace crucible::nemochonk {
@@ -94,10 +99,19 @@ class Buffer {
   uint8_t* ptr_ = nullptr;
 };
 
+// Prompt tiles hold the largest packed projection, or the expanded DSA
+// prefix and the index panels for the slot capacity. The workspace
+// allowance covers the projection.
+inline constexpr uint64_t kProjectionTiles = 18432ULL*kWidth*2;
+inline uint64_t PromptTileBytes(int context) {
+  return std::max<uint64_t>(kProjectionTiles,kernels::dsa_panel_bytes(context));
+}
 inline uint64_t Reservation(int context, bool exact = true, bool vision = false) {
   Require(context > 0 && context <= kNemoContext, "context outside 1..1048576");
   // Covers sizeof(Workspace) + kBank + gpu::kSnapshots (< 1280 MiB per forward.h:73).
-  const uint64_t base = (exact ? kResident : kPackedResident) + kTables + (1280ULL<<20) + 262144 + 6440ULL*context;
+  const uint64_t tiles = exact ? 0 : PromptTileBytes(context) - kProjectionTiles;
+  const uint64_t base = (exact ? kResident : kPackedResident) + kTables + (1280ULL<<20) + 262144 + 6440ULL*context + tiles +
+                        (!exact && ZeroSkipRows() ? kColumnCopies : 0);
   return vision ? base + kVisionResident + kVisionWorkspaceBytes : base;
 }
 // Admission at session creation covers only allocations after engine load.
@@ -152,8 +166,9 @@ struct LosslessMatrix {
 };
 
 struct GroupedMatrix {
-  Buffer packed;
+  Buffer packed, column_copy;
   kernels::g64::Matrix view{};
+  kernels::g64::Columns columns{};
 
   kernels::g64::Matrix Allocate(int n, int k, int bits=8) {
     const size_t count=size_t(n)*k, bytes=count*bits/8;
@@ -161,6 +176,10 @@ struct GroupedMatrix {
     view={packed.Data(),reinterpret_cast<uint16_t*>(packed.Data()+bytes),n,k,
           bits==8 && k==kWidth && n!=kVocab && n%128==0,bits};
     return view;
+  }
+  void CopyColumns(int rows) {
+    column_copy.Allocate(kernels::g64::ColumnBytes(view.n,view.k));
+    HIP_OK(kernels::g64::PackColumns(view,column_copy.Data(),rows,columns));
   }
 };
 
@@ -248,8 +267,13 @@ class Weights {
     MakeTables();
 #ifdef __HIPCC__
     draft.Finish();
-    kernels::linear::StripeW2<><<<dim3(kLatent/16,kExperts,kMoe+1),256>>>(
-        reinterpret_cast<uint8_t* const*>(tables_.Data()));
+    auto* planes=reinterpret_cast<uint8_t* const*>(tables_.Data());
+    if (!exact_ && ZeroSkipRows()) {
+      constexpr int batch=64;
+      Buffer work(size_t(batch)*kInner*kernels::linear::kColumnBytes);
+      HIP_OK(kernels::ColumnW2(planes,(kMoe+1)*kExperts,work.Data(),batch));
+      HIP_OK(hipDeviceSynchronize());
+    } else kernels::linear::StripeW2<><<<dim3(kLatent/16,kExperts,kMoe+1),256>>>(planes);
     HIP_OK(hipGetLastError());
     StackFilters();
 #endif
@@ -271,6 +295,7 @@ class Weights {
   kernels::GdpWeights Gdp(int layer) const { return gdp_[layer]; }
   bool Exact() const { return exact_; }
   kernels::g64::Matrix Q8(const std::string& key) const { return grouped_.at(key).view; }
+  kernels::g64::Columns Columns(const std::string& key) const { return grouped_.at(key).columns; }
 #endif
  private:
   const bool exact_;
@@ -338,7 +363,7 @@ class Weights {
     };
     for (size_t i=0;i<kPattern.size();++i) if (kPattern[i]=='M') {
       const auto p="layers."+std::to_string(i)+".attention.";
-      auto input=grouped_[p+"input"].Allocate(kernels::kGdpInput,kWidth,4);
+      auto input=grouped_[p+"input"].Allocate(kernels::kGdpInput,kWidth,GdpInputBits());
       int first=0;
       for (auto part:{"wq","wk","wv","wo_gate"}) first+=append(p+part,input,first);
       auto logits=grouped_[p+"logits"].Allocate(kernels::kGdpLogits,kWidth);
@@ -362,7 +387,9 @@ class Weights {
         continue;
       }
       const int bits=ProjectionBits(key,t.shape[0],t.shape[1]);
-      append(key,grouped_[key].Allocate(t.shape[0],t.shape[1],bits),0);
+      auto& matrix=grouped_[key];
+      append(key,matrix.Allocate(t.shape[0],t.shape[1],bits),0);
+      if (ZeroSkipRows() && bits==5 && key.ends_with(".w2")) matrix.CopyColumns(ZeroSkipRows());
     }
     int invalid;
     Buffer::Fetch(&invalid,bad,sizeof(invalid));
@@ -485,7 +512,7 @@ using BfWeight = const uint16_t*;
 #ifdef __HIPCC__
 using WideLogits = const float*;
 using Quantized = kernels::g64::Matrix;
-struct Scaled { kernels::Mx8Matrix mx; Quantized q8; int n; };
+struct Scaled { kernels::Mx8Matrix mx; Quantized q8; int n; kernels::g64::Columns columns{}; };
 struct Plain { BfWeight bf; Quantized q8; };
 using Lossless = kernels::huffman::View;
 #else
@@ -624,7 +651,7 @@ struct WeightPlan {
   Scaled Mx(const std::string& key, int n, int k=kWidth) const {
 #ifdef __HIPCC__
     if (w_.Exact()) return {w_.Mx8(key),{},n};
-    return {{},w_.Q8(key),n};
+    return {{},w_.Q8(key),n,w_.Columns(key)};
 #else
     return {w_.Bf(key+".weight"),w_.Float(key+".qscale_weight"),n,k};
 #endif

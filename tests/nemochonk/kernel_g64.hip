@@ -2,6 +2,7 @@
 #include "kernel_fixture.h"
 #include "../../engine/model/nemochonk/kernels/g64.h"
 #include "../../engine/model/nemochonk/kernels/head_screen.h"
+#include "../../engine/model/nemochonk/kernels/columns.h"
 
 #include <algorithm>
 #include <cassert>
@@ -190,11 +191,13 @@ __global__ void CheckGdpRound(int* bad) {
 }
 
 // Compare the fused GDP input against the regular two-stage kernel at
-// the actual model dimensions. Compare every FP32 output bit.
+// the actual model dimensions. Compare every FP32 output bit. 6-bit
+// inputs take the expanded tiles; only Q4 has the compact GDP product.
+template<int Bits>
 static void CheckGdpPanel() {
   constexpr int n=18432,k=3072,m=512;
   std::mt19937 rng(26);
-  std::vector<uint8_t> codes(n*k/2);
+  std::vector<uint8_t> codes(size_t(n)*k*Bits/8);
   std::vector<float> x(m*k);
   for (auto& v:codes) v=rng();
   for (auto& v:x) v=(int(rng()%257)-128)/128.f;
@@ -204,13 +207,14 @@ static void CheckGdpPanel() {
   Buffer<uint16_t> scales(s);
   Buffer<uint16_t> packed(x.size()), tile(n*k);
   Buffer<float> dx(x),y(m*n);
-  g64::Matrix a{raw.ptr,scales.ptr,n,k,false,4};
+  g64::Matrix a{raw.ptr,scales.ptr,n,k,false,Bits};
   NK_CHECK(g64::ProjectPanel(a,dx.ptr,y.ptr,m,packed.ptr));
   const auto ref=y.Get();
   NK_CHECK(hipMemset(y.ptr,0,y.n*sizeof(float)));
   NK_CHECK(g64::ProjectPanel(a,dx.ptr,y.ptr,m,packed.ptr,tile.ptr));
   const auto actual=y.Get();
   assert(std::memcmp(actual.data(),ref.data(),m*n*sizeof(float))==0);
+  if constexpr (Bits!=4) return;
 
   Buffer<int> bad(std::vector<int>{0});
   CheckGdpRound<<<256,256>>>(bad.ptr);
@@ -402,15 +406,48 @@ static void CheckScreen() {
   std::puts("PASS bounded target: ties, both formats, exceptional scales and activations");
 }
 
+static void CheckColumns(int k) {
+  constexpr int n=256;
+  std::mt19937 rng(k);
+  std::vector<uint8_t> codes(size_t(n)*k*5/8);
+  std::vector<uint16_t> scales(size_t(n)*k/32);
+  for (auto& v:codes) v=rng();
+  for (auto& v:scales) v=uint16_t((rng()&0x807f)|0x3b00);
+  Buffer<uint8_t> dc(codes), copy(g64::ColumnBytes(n,k));
+  Buffer<uint16_t> ds(scales);
+  const g64::Matrix a{dc.ptr,ds.ptr,n,k,false,5};
+  g64::Columns columns;
+  NK_CHECK(g64::PackColumns(a,copy.ptr,4,columns));
+  for (int zeros:{0,50,90,100}) {
+    std::vector<float> x(4*k);
+    for (auto& v:x) v=int(rng()%100)<zeros ? 0.f : format::Expand(format::Bfloat(float(rng()%8192)/67.f));
+    for (int j=k/2;j<k/2+512;++j) x[j]=x[k+j]=x[2*k+j]=x[3*k+j]=0;
+    Buffer<float> dx(x), want(4*n), got(4*n);
+    auto check=[&]<int R>() {
+      NK_CHECK((g64::ProjectLow<5,true>(a,dx.ptr,want.ptr,R,false)));
+      NK_CHECK(g64::ProjectColumns<R>(columns,dx.ptr,got.ptr));
+      assert(std::memcmp(got.Get().data(),want.Get().data(),R*n*sizeof(float))==0);
+    };
+    check.template operator()<1>();
+    check.template operator()<2>();
+    check.template operator()<3>();
+    check.template operator()<4>();
+  }
+  std::printf("PASS zero-skip columns k=%d\n",k);
+}
+
 int main() {
   CheckScreen();
-  CheckGdpPanel();
+  CheckGdpPanel<4>();
+  CheckGdpPanel<6>();
   CheckPackedInput<3072,false>();
   CheckPackedInput<4096,true>();
   CheckPackedInput<12288,true>();
   CheckDensePair(4096);
   CheckDensePair(12288);
   CheckTail();
+  CheckColumns(4096);
+  CheckColumns(12288);
   for (int k:{1536,3072,4096,12288}) {
     CheckLow<4>(k);
     CheckLow<5>(k);

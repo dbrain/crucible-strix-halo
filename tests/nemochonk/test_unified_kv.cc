@@ -111,6 +111,60 @@ void TestReplyReuse(const char* ckpt) {
   std::puts("PASS full and partial reply checkpoints");
 }
 
+// A lone active slot drafts trees beside a configured peer. The peer's prompts and
+// replies reuse the shared workspace between steps and must not leak into either reply.
+void TestInterleavedTrees(const char* ckpt) {
+  auto engine = LoadEngineBackend({ckpt, 4096, 16, -1});
+  SessionConfig sc;
+  sc.slots = 2;
+  auto session = engine->CreateSession(sc);
+  const size_t vocab = engine->Info().vocab;
+  struct Stream {
+    uint64_t id;
+    OpenRequest r;
+    RunOut out, ref;
+    bool done = false;
+  };
+  for (double temperature : {0.0, 0.7}) {
+    std::array<Stream, 2> streams;
+    for (int i = 0; i < 2; ++i) {
+      auto& s = streams[i];
+      s.id = uint64_t(i + 1);
+      s.r.ids = MakePrompt(90 + 60 * i, 31 * i);
+      s.r.max_tokens = 96;
+      s.r.default_stop = false;
+      s.r.temperature = temperature;
+      s.r.min_p = 0.005;
+      s.r.seed = 1257;
+      s.r.cache_control = "bypass";
+      s.r.spec = 0;
+      s.ref = RunSingle(*engine, *session, s.id, s.r, true);
+      s.r.spec = 3;
+    }
+    for (auto& s : streams) session->Open(s.id, s.r);
+    for (int step = 0; !streams[0].done || !streams[1].done; ++step) {
+      auto& s = streams[streams[0].done || (!streams[1].done && step % 3 == 2)];
+      const auto events = s.out.tokens.empty() ? session->PrefillBatch({s.id}) : session->SpecStep(s.id);
+      const size_t first = s.out.tokens.size();
+      for (const auto& e : events) {
+        REQUIRE(e.kind != CRUCIBLE_EVENT_ERROR, "interleaved stream failed");
+        if (e.kind == CRUCIBLE_EVENT_TOKEN) s.out.tokens.push_back(e.token);
+        s.done |= e.kind == CRUCIBLE_EVENT_DONE;
+      }
+      const size_t rows = s.out.tokens.size() - first;
+      if (!rows) continue;
+      s.out.logits.resize(s.out.tokens.size() * vocab);
+      engine->CopyLogits(0, int(rows), s.out.logits.data() + first * vocab);
+    }
+    for (auto& s : streams) {
+      REQUIRE(s.out.tokens == s.ref.tokens, "interleaved trees change tokens");
+      REQUIRE(!std::memcmp(s.out.logits.data(), s.ref.logits.data(), s.ref.logits.size() * sizeof(float)),
+              "interleaved trees change logits");
+    }
+  }
+  std::puts("PASS interleaved trees match AR");
+}
+
 void TestConcurrencyC16AndParity(const char* ckpt) {
   std::printf("[1/4] Testing C=1..16 concurrency soak and bitwise parity...\n");
   std::fflush(stdout);
@@ -696,13 +750,15 @@ void TestPhase2CDynamicSegmentsLifoAndCeiling(const char* ckpt) {
 
 int main(int argc, char** argv) try {
   if (argc != 2 && argc != 3) {
-    std::fprintf(stderr, "usage: %s <checkpoint_dir> [ablate_safetensors|--reply-reuse]\n", argv[0]);
+    std::fprintf(stderr, "usage: %s <checkpoint_dir> [ablate_safetensors|--reply-reuse|--trees]\n", argv[0]);
     return 2;
   }
   if (argc == 3 && std::strcmp(argv[2], "--reply-reuse") == 0) {
     TestReplyReuse(argv[1]);
     return 0;
   }
+  TestInterleavedTrees(argv[1]);
+  if (argc == 3 && std::strcmp(argv[2], "--trees") == 0) return 0;
   TestConcurrencyC16AndParity(argv[1]);
   TestSpillReloadThermalDropAndFifo(argv[1]);
   BenchSingleStream(argv[1]);

@@ -130,9 +130,10 @@ std::vector<PageKey> PlanSpilledPrefix(nemochonk::KvPageSpillStore& store, const
     const auto image = ComputeBlockImageDigest(images, start, kKvPageTokens);
     parent = ComputePrefixBlockHash(tenant, parent, tokens.subspan(start, kKvPageTokens), image);
     const PageKey key{tenant, parent, image};
-    if (!store.HasPage(key)) break;
+    // A queued write is in neither tier yet. Recomputing the block costs far more than waiting for it.
+    if (!store.AwaitWritten(nemochonk::SpillKind::Page, key)) break;
     keys.push_back(key);
-    if (store.HasGdpCheckpoint(key) || matches_tail(key, b + 1)) usable = keys.size();
+    if (store.AwaitWritten(nemochonk::SpillKind::Gdp, key) || matches_tail(key, b + 1)) usable = keys.size();
   }
   if (!usable && !keys.empty()) {
     std::fprintf(stderr, "kv-pool: restore_miss reason=no_checkpoint disk_pages=%zu\n", keys.size());

@@ -17,7 +17,7 @@ inline void Network::FinishDense(const DenseWeights& w,int m,size_t layer) {
     const auto extra=plan_.layers[layer+1].shortcut;
     if (extra.read) second={extra.read,extra.norm,a_->shortcut};
   }
-  gpu::ProjectWide<false>(a_->mid,{w.w2.q8,a_->update},nullptr,{},m,
+  gpu::ProjectWide<false>(a_->mid,{w.w2.q8,a_->update},w.w2.columns,nullptr,{},m,
       {a_->streams,{first.read,first.norm,last ? a_->hidden : a_->x},second,wide_[layer],&a_->gpu.output_done,
        last ? nullptr : reinterpret_cast<uint16_t*>(a_->gpu.prepared),LayerAblate(layer)});
 }
@@ -30,13 +30,15 @@ inline void Network::DecodeGdp(const RecurrentWeights& w,int m,int layer,const E
   // Unlike the prompt layout, decay/beta and routing are live together.
   static_assert(std::size_t(gpu::kFusedRows)*kernels::kGdpLogits<=kExactChunk*72);
   static_assert(kPattern.find("MM")==std::string_view::npos && kPattern.find("*M")==std::string_view::npos);
-  const auto* input=m>6 ? a_->gpu.prepared : a_->x;
+  const bool low=w.input.bits==4;
+  const auto* input=low && m>6 ? a_->gpu.prepared : a_->x;
   gpu::InputGrid grid{input,a_->x,a_->shortcut,{w.input,a_->expert_mid},{},{},{w.logits,a_->beta},{},{}};
   if (next) {
     grid.gate={next->gate.q8,a_->routing};
     grid.down={next->down.q8,a_->down};
   }
-  gpu::ProjectInput<4,5>(grid,m);
+  if (low) gpu::ProjectInput<4,5>(grid,m);
+  else gpu::ProjectInput<6,5,true>(grid,m);
   kernels::GdpRows io{a_->expert_mid,a_->beta,a_->heads,kernels::kGdpInput,kernels::kGdpLogits,
                       kernels::kGdpOutput,true};
   const kernels::GdpState live_base{reinterpret_cast<float*>(slot_->live.Data()),nullptr};
@@ -98,7 +100,8 @@ template<int Bits,bool Draft> inline void Network::DecodeMixture(const ExpertWei
     kernels::WideRead first{next.first.read,next.first.norm,a_->x};
     kernels::WideRead second{};
     if (next.shortcut.read) second={next.shortcut.read,next.shortcut.norm,a_->shortcut};
-    gpu::ProjectWide(packed ? a_->mid : shared,{w.shared.w2.q8,a_->update},a_->mixture,{w.up.q8,a_->routed},m,
+    gpu::ProjectWide(packed ? a_->mid : shared,{w.shared.w2.q8,a_->update},w.shared.w2.columns,a_->mixture,
+                     {w.up.q8,a_->routed},m,
                      {a_->streams,first,second,wide_[layer],&a_->gpu.output_done,
                       reinterpret_cast<uint16_t*>(a_->gpu.prepared),LayerAblate(layer)});
   }
